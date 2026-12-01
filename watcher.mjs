@@ -1,14 +1,22 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import * as cheerio from "cheerio";
+import { reloginWithPlaywright } from "./auth-relogin.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TARGET_URL = "https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu";
 const EXCLUDED_KEYWORDS = ["đã đủ số lượng", "hết hạn", "đã đăng ký"];
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const SESSION_CACHE_DIR = path.join(__dirname, ".session-cache");
+const SESSION_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "cookie.txt");
+
+export function isDaytimeVn(now = new Date()) {
+  const vnMinutes = ((now.getUTCHours() + 7) % 24) * 60 + now.getUTCMinutes();
+  return vnMinutes >= 7 * 60 && vnMinutes < 21 * 60 + 30;
+}
 
 // Load pure parser/schedule functions from content.js (classic MV3 script) without duplicating logic
 function loadContentHelpers() {
@@ -28,6 +36,21 @@ export function loadSchedule(envSchedule = process.env.SCHEDULE_JSON) {
     }
   }
   return JSON.parse(readFileSync(path.join(__dirname, "schedule.json"), "utf8"));
+}
+
+function loadInitialCookie() {
+  if (existsSync(SESSION_COOKIE_FILE)) {
+    const cached = readFileSync(SESSION_COOKIE_FILE, "utf8").trim();
+    if (cached) return cached;
+  }
+  return (process.env.IUH_COOKIE || "").trim();
+}
+
+function saveCookieToCache(cookieValue) {
+  const cleaned = (cookieValue || "").trim();
+  if (!cleaned) return;
+  mkdirSync(SESSION_CACHE_DIR, { recursive: true });
+  writeFileSync(SESSION_COOKIE_FILE, `${cleaned}\n`, "utf8");
 }
 
 export function parseSlotCounts(title, tds) {
@@ -168,35 +191,65 @@ async function sendDiscord(webhookUrl, payload) {
 }
 
 function saveState(statePath, state) {
-  writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  // Chỉ lưu trạng thái sự kiện & cờ cảnh báo, tuyệt đối không lưu cookie hay thông tin đăng nhập
+  const safeState = {
+    notifiedIds: Array.isArray(state.notifiedIds) ? state.notifiedIds : [],
+    sessionExpiredAlerted: Boolean(state.sessionExpiredAlerted),
+  };
+  writeFileSync(statePath, `${JSON.stringify(safeState, null, 2)}\n`, "utf8");
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function pollOnce({ targetUrl, cookie, webhookUrl, schedule, state, statePath, forceReport }) {
+async function fetchEventsHtml(targetUrl, cookie) {
   const res = await fetch(targetUrl, {
     headers: {
       Cookie: cookie,
       "User-Agent": BROWSER_UA,
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+      "Accept-Language": "vi-VN,vi;q=0.9",
+      Referer: DEFAULT_TARGET_URL,
     },
   });
   if (!res.ok) {
     throw new Error(`Fetch IUH HTTP ${res.status}`);
   }
+  return res.text();
+}
 
-  const html = await res.text();
-  const { hasTable, events } = extractAllEvents(html, schedule);
+async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, statePath, forceReport }) {
+  let html = await fetchEventsHtml(targetUrl, session.cookie);
+  let parsed = extractAllEvents(html, schedule);
+
+  if (!parsed.hasTable && !session.reloginAttemptedThisRun) {
+    const hasCredentials = Boolean((process.env.IUH_USER || "").trim() && (process.env.IUH_PASS || "").trim());
+    if (hasCredentials) {
+      session.reloginAttemptedThisRun = true;
+      console.log("Phát hiện session hết hạn, đang thử tự động đăng nhập lại...");
+      try {
+        const freshCookie = await reloginWithPlaywright();
+        if (freshCookie) {
+          session.cookie = freshCookie.trim();
+          saveCookieToCache(session.cookie);
+          html = await fetchEventsHtml(targetUrl, session.cookie);
+          parsed = extractAllEvents(html, schedule);
+        }
+      } catch (err) {
+        console.error("[relogin] Tự động đăng nhập lại thất bại:", err.message);
+      }
+    }
+  }
+
+  const { hasTable, events } = parsed;
 
   if (!hasTable) {
     if (!state.sessionExpiredAlerted || forceReport) {
       await sendDiscord(webhookUrl, {
         content: [
-          "⚠️ **[IUH ĐRL Watcher] Session đã hết hạn hoặc bị khóa theo IP**",
-          "Không tìm thấy bảng `table.tblDoanvien`. Vui lòng đăng nhập lại và cập nhật secret `IUH_COOKIE` trên GitHub Actions.",
+          "⚠️ **[IUH ĐRL Watcher] Session đã hết hạn hoặc tự động đăng nhập lại thất bại**",
+          "Không tìm thấy bảng `table.tblDoanvien`. Vui lòng kiểm tra `IUH_USER`, `IUH_PASS`, `GEMINI_API_KEY` hoặc cập nhật `IUH_COOKIE`.",
           `Link kiểm tra: ${targetUrl}`,
         ].join("\n"),
       });
@@ -245,13 +298,22 @@ async function pollOnce({ targetUrl, cookie, webhookUrl, schedule, state, stateP
 
 async function main() {
   const targetUrl = (process.env.TARGET_URL || DEFAULT_TARGET_URL).trim();
-  const cookie = (process.env.IUH_COOKIE || "").trim();
   const webhookUrl = (process.env.DISCORD_WEBHOOK_URL || "").trim();
   const forceReport = process.env.FORCE_REPORT === "true";
-  const pollDurationMs = forceReport ? 0 : Math.max(0, Number(process.env.POLL_DURATION_MS ?? 270000));
-  const pollIntervalMs = Math.max(1000, Number(process.env.POLL_INTERVAL_MS ?? 25000));
+  const daytime = isDaytimeVn();
+  const singleShot = forceReport || !daytime;
+  const pollDurationMs = singleShot ? 0 : Math.max(0, Number(process.env.POLL_DURATION_MS ?? 270000));
+  const pollIntervalMs = Math.max(1000, Number(process.env.POLL_INTERVAL_MS ?? 35000));
+  const pollJitterMs = Math.max(0, Number(process.env.POLL_JITTER_MS ?? 5000));
 
-  if (!cookie) throw new Error("Thiếu biến môi trường IUH_COOKIE");
+  const session = {
+    cookie: loadInitialCookie(),
+    reloginAttemptedThisRun: false,
+  };
+
+  if (!session.cookie && !(process.env.IUH_USER && process.env.IUH_PASS)) {
+    throw new Error("Thiếu IUH_COOKIE và không có IUH_USER/IUH_PASS để đăng nhập");
+  }
   if (!webhookUrl) throw new Error("Thiếu biến môi trường DISCORD_WEBHOOK_URL");
 
   const statePath = path.join(__dirname, "state.json");
@@ -271,7 +333,7 @@ async function main() {
     try {
       const { stop } = await pollOnce({
         targetUrl,
-        cookie,
+        session,
         webhookUrl,
         schedule,
         state,
@@ -279,15 +341,16 @@ async function main() {
         forceReport,
       });
       anySuccess = true;
-      if (stop || forceReport) break;
+      if (stop || singleShot) break;
     } catch (err) {
       console.error(`[watcher] Lần quét #${attempt} lỗi:`, err.message);
-      if (forceReport) break;
+      if (singleShot) break;
     }
 
     const remainingMs = deadline - Date.now();
     if (remainingMs < 1000) break;
-    await sleep(Math.min(pollIntervalMs, remainingMs));
+    const jitter = pollJitterMs > 0 ? Math.floor(Math.random() * (pollJitterMs + 1)) : 0;
+    await sleep(Math.min(pollIntervalMs + jitter, remainingMs));
   }
 
   if (!anySuccess) {

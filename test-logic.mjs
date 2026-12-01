@@ -9,6 +9,7 @@ import {
   extractAllEvents,
   buildDiscordEmbedPayload,
   loadSchedule,
+  isDaytimeVn,
 } from "./watcher.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -122,5 +123,11 @@ assert.throws(
   (err) => err.message === "SCHEDULE_JSON không phải JSON hợp lệ" && !err.message.includes("bad-secret")
 );
 assert.strictEqual(loadSchedule("").buffer_minutes, schedule.buffer_minutes);
+
+// 6. isDaytimeVn boundaries (07:00 - 21:30 GMT+7 = 00:00 - 14:30 UTC)
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T00:00:00Z")), true);  // 07:00 VN
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T14:29:00Z")), true);  // 21:29 VN
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T14:30:00Z")), false); // 21:30 VN
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T23:59:00Z")), false); // 06:59 VN
 
 console.log("All checks passed!");
