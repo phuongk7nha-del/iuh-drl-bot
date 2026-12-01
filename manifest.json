@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "IUH ĐRL Assistant",
+  "version": "1.0.0",
+  "description": "Phát hiện sự kiện ĐRL IUH không trùng lịch, báo qua Discord và tạo lịch nhắc Google Calendar khi xác nhận đăng ký.",
+  "permissions": [
+    "storage",
+    "identity",
+    "notifications"
+  ],
+  "host_permissions": [
+    "*://*.iuh.edu.vn/*",
+    "https://www.googleapis.com/*",
+    "https://discord.com/api/webhooks/*"
+  ],
+  "oauth2": {
+    "client_id": "866535965156-44t70lb0jjg82sa4v4cmoq1fj9bv0l02.apps.googleusercontent.com",
+    "scopes": [
+      "https://www.googleapis.com/auth/calendar.events"
+    ]
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.iuh.edu.vn/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["schedule.json"],
+      "matches": ["*://*.iuh.edu.vn/*"]
+    }
+  ]
+}

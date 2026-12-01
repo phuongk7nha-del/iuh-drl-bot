@@ -1,0 +1,51 @@
+name: Watch IUH DRL Events
+
+on:
+  schedule:
+    # 24/7 burst polling: every 5 minutes, each run polls every 25s for 4.5 minutes
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: watch-drl
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run DRL watcher (burst polling)
+        env:
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+          IUH_COOKIE: ${{ secrets.IUH_COOKIE }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SCHEDULE_JSON: ${{ secrets.SCHEDULE_JSON }}
+          FORCE_REPORT: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          POLL_DURATION_MS: "270000"
+          POLL_INTERVAL_MS: "25000"
+        run: node watcher.mjs
+
+      - name: Commit updated state.json
+        run: |
+          if ! git diff --quiet state.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "chore: update state.json"
+            git push
+          fi
