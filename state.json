@@ -1,4 +1,6 @@
 {
-  "notifiedIds": [],
-  "sessionExpiredAlerted": true
+  "notifiedIds": [
+    "4349"
+  ],
+  "sessionExpiredAlerted": false
 }
