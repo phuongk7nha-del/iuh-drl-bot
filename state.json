@@ -2,6 +2,5 @@
   "notifiedIds": [
     "4349"
   ],
-  "notifiedSlots": {},
-  "sessionExpiredAlerted": true
+  "sessionExpiredAlerted": false
 }
