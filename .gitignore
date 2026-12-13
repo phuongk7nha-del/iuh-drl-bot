@@ -1,4 +1,8 @@
 node_modules/
 schedule.json
 .session-cache/
-
+.env
+.env.*
+*.traineddata
+*.log
+*.png
