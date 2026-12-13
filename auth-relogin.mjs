@@ -1,73 +1,29 @@
 import { chromium } from 'playwright';
 import Tesseract from 'tesseract.js';
-import { preprocessImage } from './image-preprocessor.mjs';
 
-function cleanCaptchaText(raw = '') {
-  return String(raw || '')
-    .replace(/[^a-zA-Z0-9]/g, '')
-    .toLowerCase()
-    .trim()
-    .slice(0, 5);
-}
+async function upscaleImageBuffer(page, pngBuffer) {
+  // Phóng to ảnh Captcha gấp 3 lần bằng Canvas trong trình duyệt để nét chữ rõ hơn
+  const base64Input = pngBuffer.toString('base64');
+  const dataUrl = await page.evaluate(async (b64) => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = 3;
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width * scale;
+        canvas.height = img.height * scale;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/png').split(',')[1] || '');
+      };
+      img.onerror = () => resolve('');
+      img.src = `data:image/png;base64,${b64}`;
+    });
+  }, base64Input);
 
-async function recognizeWithTesseract(pngBuffer) {
-  const {
-    data: { text }
-  } = await Tesseract.recognize(pngBuffer, 'eng', {
-    tessedit_char_whitelist: '0123456789abcdefghijklmnopqrstuvwxyz'
-  });
-  return cleanCaptchaText(text);
-}
-
-/**
- * Ưu tiên xử lý ảnh bằng image-preprocessor.mjs + Tesseract qua các biến thể
- * (đặc biệt biến thể đã khử gạch ngang/nhiễu). Nếu không ra mã hợp lệ mới gọi Gemini.
- */
-async function solveCaptchaImageFirst(rawPngBuffer) {
-  const prep = await preprocessImage(rawPngBuffer, {
-    scale: 3,
-    denoiseStrength: 1,
-    removeHorizontalLines: true,
-    thresholdBias: 0.12
-  });
-
-  // Thứ tự ưu tiên: bản đã khử gạch ngang & làm sạch -> bản ngưỡng thích ứng -> bản tương phản sạch
-  const priorityIds = [
-    '04_line_removed_clean',
-    '03_denoised_threshold',
-    '02_contrast_clean'
-  ];
-  const variantMap = new Map((prep.variants || []).map((v) => [v.id, v]));
-  const orderedVariants = priorityIds
-    .map((id) => variantMap.get(id))
-    .filter((v) => v && v.pngBuffer);
-
-  for (const variant of orderedVariants) {
-    try {
-      const code = await recognizeWithTesseract(variant.pngBuffer);
-      if (code.length >= 4) {
-        return { code, reason: `ok:img_ocr:${variant.id}` };
-      }
-    } catch {
-      // Bỏ qua biến thể lỗi, thử biến thể kế tiếp
-    }
-  }
-
-  // Fallback sang Gemini Vision API nếu xử lý ảnh + OCR chưa ra kết quả hợp lệ
-  const fallbackVariant =
-    variantMap.get('04_line_removed_clean') ||
-    variantMap.get('02_contrast_clean') ||
-    variantMap.get('01_upscaled');
-  const geminiBase64 = fallbackVariant
-    ? fallbackVariant.pngBuffer.toString('base64')
-    : rawPngBuffer.toString('base64');
-
-  const geminiResult = await solveCaptchaWithGemini(geminiBase64);
-  if (geminiResult.code) {
-    return { code: geminiResult.code, reason: `fallback:${geminiResult.reason}` };
-  }
-
-  return { code: '', reason: `img_ocr_miss -> ${geminiResult.reason}` };
+  return dataUrl ? Buffer.from(dataUrl, 'base64') : pngBuffer;
 }
 
 async function solveCaptchaWithGemini(base64Png) {
@@ -78,53 +34,47 @@ async function solveCaptchaWithGemini(base64Png) {
   let lastError = 'unknown';
 
   for (const model of models) {
-    let res;
-    try {
-      res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(15000),
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: 'Look closely at this captcha image. It contains 5 alphanumeric characters (a-z, 0-9) with thin crossing lines and speckled background noise. Ignore the crossing lines and background dots. Return ONLY the 5 characters, no spaces, no punctuation, no markdown.'
-                  },
-                  {
-                    inline_data: {
-                      mime_type: 'image/png',
-                      data: base64Png
-                    }
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: 'Look closely at this captcha image. It contains 5 alphanumeric characters (a-z, 0-9) with thin crossing lines and speckled background noise. Ignore the crossing lines and background dots. Return ONLY the 5 characters, no spaces, no punctuation, no markdown.'
+                },
+                {
+                  inline_data: {
+                    mime_type: 'image/png',
+                    data: base64Png
                   }
-                ]
-              }
-            ],
-            generationConfig: {
-              temperature: 0
+                }
+              ]
             }
-          })
-        }
-      );
-    } catch (err) {
-      lastError = `${model} ${err.name || 'network_error'}`;
-      continue;
-    }
+          ],
+          generationConfig: {
+            temperature: 0
+          }
+        })
+      }
+    );
 
     if (!res.ok) {
-      lastError = `${model} HTTP ${res.status}`;
+      const errText = await res.text().catch(() => '');
+      lastError = `${model} HTTP ${res.status}: ${errText.slice(0, 120)}`;
       continue;
     }
 
     const data = await res.json();
     const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleaned = cleanCaptchaText(raw);
+    const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().trim().slice(0, 5);
     if (cleaned.length >= 4) {
       return { code: cleaned, reason: `ok:${model}` };
     }
-    lastError = `${model} empty_or_short`;
+    lastError = `${model} empty_or_short ("${raw.trim()}")`;
   }
 
   return { code: '', reason: lastError };
@@ -172,9 +122,20 @@ export async function reloginWithPlaywright() {
       await passInput.fill(pass);
 
       const rawPng = await captchaImg.screenshot({ scale: 'device' });
-      const { code: captchaCode, reason } = await solveCaptchaImageFirst(rawPng);
+      const cleanPng = await upscaleImageBuffer(page, rawPng);
 
-      console.log(`[relogin] Lần ${attempt}/3 (${reason})`);
+      let { code: captchaCode, reason } = await solveCaptchaWithGemini(cleanPng.toString('base64'));
+      if (!captchaCode) {
+        const {
+          data: { text }
+        } = await Tesseract.recognize(cleanPng, 'eng', {
+          tessedit_char_whitelist: '0123456789abcdefghijklmnopqrstuvwxyz'
+        });
+        captchaCode = text.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().trim().slice(0, 5);
+        reason = `${reason} -> fallback tesseract`;
+      }
+
+      console.log(`[relogin] Lần ${attempt}/3 | OCR: "${captchaCode}" (${reason})`);
       await captchaInput.fill(captchaCode);
 
       const submitBtn = page
@@ -195,7 +156,11 @@ export async function reloginWithPlaywright() {
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 
-      diagnostics.push(`Lần ${attempt} (${reason})`);
+      const bodySnippet = (await page.locator('body').innerText().catch(() => ''))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
+      diagnostics.push(`Lần ${attempt} [code="${captchaCode}", ${reason}]: ${bodySnippet}`);
 
       await page.waitForTimeout(2500);
     }

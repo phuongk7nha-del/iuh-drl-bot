@@ -9,9 +9,7 @@ import {
   extractAllEvents,
   buildDiscordEmbedPayload,
   loadSchedule,
-  isQuietHoursVn,
-  isEligibleEvent,
-  hasSignificantSlotChange,
+  isDaytimeVn,
 } from "./watcher.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -126,44 +124,10 @@ assert.throws(
 );
 assert.strictEqual(loadSchedule("").buffer_minutes, schedule.buffer_minutes);
 
-// 6. isQuietHoursVn boundaries (01:00 - 06:59 GMT+7 = 18:00 - 23:59 UTC)
-assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T00:00:00Z")), false); // 07:00 VN
-assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T16:59:00Z")), false); // 23:59 VN
-assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T17:00:00Z")), false); // 00:00 VN
-assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T17:59:00Z")), false); // 00:59 VN
-assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T18:00:00Z")), true);  // 01:00 VN
-assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T23:59:00Z")), true);  // 06:59 VN
-
-// 7. isEligibleEvent checks
-assert.strictEqual(isEligibleEvent(activeRes.events[0]), true);
-assert.strictEqual(isEligibleEvent(conflictRes.events[0]), false);
-assert.strictEqual(isEligibleEvent(sampleRes.events[0]), false);
-assert.strictEqual(
-  isEligibleEvent({ isAvailable: true, conflictInfo: { isConflict: false }, slots: { registered: 50, total: 50, remaining: 0 } }),
-  false
-);
-assert.strictEqual(
-  isEligibleEvent({ isAvailable: true, conflictInfo: { isConflict: false }, slots: null }),
-  true
-);
-
-// 8. hasSignificantSlotChange checks
-assert.strictEqual(hasSignificantSlotChange(250, { registered: 0, total: 250, remaining: 250 }), false);
-assert.strictEqual(hasSignificantSlotChange(250, { registered: 5, total: 250, remaining: 245 }), false);
-assert.strictEqual(hasSignificantSlotChange(250, { registered: 50, total: 250, remaining: 200 }), true);
-assert.strictEqual(hasSignificantSlotChange(15, { registered: 40, total: 50, remaining: 10 }), true);
-assert.strictEqual(hasSignificantSlotChange(0, { registered: 47, total: 50, remaining: 3 }), true);
-assert.strictEqual(hasSignificantSlotChange(undefined, { registered: 47, total: 50, remaining: 3 }), false);
-assert.strictEqual(hasSignificantSlotChange(5, null), false);
-
-// 9. Discord Embed with changedSlotsMap
-const slotChangePayload = buildDiscordEmbedPayload([activeRes.events[0]], {
-  changedSlotsMap: new Map([["4343", 20]]),
-  targetUrl,
-  isForceReport: false,
-});
-assert.ok(slotChangePayload.embeds[0].title.includes("thay đổi slot"));
-assert.ok(slotChangePayload.embeds[0].fields[0].name.startsWith("🔄 "));
-assert.ok(slotChangePayload.embeds[0].fields[0].value.includes("trước: 20"));
+// 6. isDaytimeVn boundaries (07:00 - 21:30 GMT+7 = 00:00 - 14:30 UTC)
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T00:00:00Z")), true);  // 07:00 VN
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T14:29:00Z")), true);  // 21:29 VN
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T14:30:00Z")), false); // 21:30 VN
+assert.strictEqual(isDaytimeVn(new Date("2026-12-01T23:59:00Z")), false); // 06:59 VN
 
 console.log("All checks passed!");

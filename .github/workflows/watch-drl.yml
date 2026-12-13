@@ -2,10 +2,12 @@ name: Watch IUH DRL Events
 
 on:
   schedule:
-    # Active (07:00 - 00:59 GMT+7 / 00:00 - 17:59 UTC): every 5 minutes
-    - cron: "*/5 0-17 * * *"
-    # Quiet hours (01:00 - 06:59 GMT+7 / 18:00 - 23:59 UTC): every 30 minutes
-    - cron: "*/30 18-23 * * *"
+    # Daytime (07:00 - 21:25 GMT+7): every 5 minutes (burst polling 35s + 0-5s jitter)
+    - cron: "*/5 0-13 * * *"
+    - cron: "0,5,10,15,20,25 14 * * *"
+    # Nighttime (21:30 - 06:50 GMT+7): every 10 minutes (single-shot keep-alive)
+    - cron: "30,40,50 14 * * *"
+    - cron: "*/10 15-23 * * *"
   workflow_dispatch:
 
 permissions:
@@ -18,7 +20,6 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,7 +31,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install
 
       - name: Install Playwright Chromium
         run: npx playwright install chromium --with-deps
@@ -42,8 +43,8 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SCHEDULE_JSON: ${{ secrets.SCHEDULE_JSON }}
           FORCE_REPORT: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
-          POLL_DURATION_MS: "240000"
-          POLL_INTERVAL_MS: "15000"
+          POLL_DURATION_MS: "270000"
+          POLL_INTERVAL_MS: "35000"
           POLL_JITTER_MS: "5000"
           IUH_USER: ${{ secrets.IUH_USER }}
           IUH_PASS: ${{ secrets.IUH_PASS }}

@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import * as cheerio from "cheerio";
+import { reloginWithPlaywright } from "./auth-relogin.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TARGET_URL = "https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu";
@@ -12,24 +13,9 @@ const BROWSER_UA =
 const SESSION_CACHE_DIR = path.join(__dirname, ".session-cache");
 const SESSION_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "cookie.txt");
 
-export function isQuietHoursVn(now = new Date()) {
-  const vnHour = (now.getUTCHours() + 7) % 24;
-  return vnHour >= 1 && vnHour < 7;
-}
-
-export function isEligibleEvent(ev) {
-  return Boolean(
-    ev.isAvailable && !ev.conflictInfo?.isConflict && (ev.slots === null || ev.slots.remaining > 0)
-  );
-}
-
-export function hasSignificantSlotChange(prevRemaining, slots) {
-  if (typeof prevRemaining !== "number" || !slots) return false;
-  const curr = slots.remaining;
-  if (curr === prevRemaining) return false;
-  if (prevRemaining === 0 && curr > 0) return true;
-  if (prevRemaining > 10 && curr <= 10) return true;
-  return Math.abs(curr - prevRemaining) >= Math.max(10, Math.ceil(slots.total * 0.2));
+export function isDaytimeVn(now = new Date()) {
+  const vnMinutes = ((now.getUTCHours() + 7) % 24) * 60 + now.getUTCMinutes();
+  return vnMinutes >= 7 * 60 && vnMinutes < 21 * 60 + 30;
 }
 
 // Load pure parser/schedule functions from content.js (classic MV3 script) without duplicating logic
@@ -142,24 +128,12 @@ export function extractAllEvents(html, schedule) {
   return { hasTable: true, events };
 }
 
-export function buildDiscordEmbedPayload(
-  events,
-  { newIdsSet = new Set(), changedSlotsMap = new Map(), targetUrl, isForceReport = false }
-) {
+export function buildDiscordEmbedPayload(events, { newIdsSet = new Set(), targetUrl, isForceReport = false }) {
   const hasFreeAvailable = events.some((ev) => ev.isAvailable && !ev.conflictInfo.isConflict);
   const fields = events.slice(0, 25).map((ev) => {
-    const prefix =
-      !isForceReport && newIdsSet.has(ev.id)
-        ? "🆕 "
-        : !isForceReport && changedSlotsMap.has(ev.id)
-          ? "🔄 "
-          : "";
-    const slotSuffix =
-      !isForceReport && changedSlotsMap.has(ev.id)
-        ? `, trước: ${changedSlotsMap.get(ev.id)}`
-        : "";
+    const prefix = !isForceReport && newIdsSet.has(ev.id) ? "🆕 " : "";
     const slotLine = ev.slots
-      ? `👥 ${ev.slots.registered}/${ev.slots.total} (Còn ${ev.slots.remaining} slot${slotSuffix})`
+      ? `👥 ${ev.slots.registered}/${ev.slots.total} (Còn ${ev.slots.remaining} slot)`
       : "👥 Không rõ số lượng";
     const metaParts = [];
     if (ev.timeText) metaParts.push(`🕒 ${ev.timeText}`);
@@ -182,11 +156,7 @@ export function buildDiscordEmbedPayload(
 
   const title = isForceReport
     ? `📋 IUH ĐRL — Báo cáo kiểm tra thủ công (${events.length} sự kiện)`
-    : newIdsSet.size > 0 && changedSlotsMap.size > 0
-      ? `📢 IUH ĐRL — ${newIdsSet.size} sự kiện mới, ${changedSlotsMap.size} thay đổi slot`
-      : changedSlotsMap.size > 0
-        ? `🔄 IUH ĐRL — ${changedSlotsMap.size} sự kiện thay đổi slot`
-        : `📢 IUH ĐRL — ${newIdsSet.size} sự kiện mới (${events.length} hợp lệ)`;
+    : `📢 IUH ĐRL — ${newIdsSet.size} sự kiện mới (${events.length} đang mở)`;
 
   const description = events.length
     ? `🔗 [Mở trang đăng ký IUH](${targetUrl})`
@@ -214,7 +184,6 @@ async function sendDiscord(webhookUrl, payload) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) {
     throw new Error(`Discord Webhook HTTP ${res.status}`);
@@ -224,11 +193,7 @@ async function sendDiscord(webhookUrl, payload) {
 function saveState(statePath, state) {
   // Chỉ lưu trạng thái sự kiện & cờ cảnh báo, tuyệt đối không lưu cookie hay thông tin đăng nhập
   const safeState = {
-    notifiedIds: Array.isArray(state.notifiedIds) ? [...new Set(state.notifiedIds)] : [],
-    notifiedSlots:
-      state.notifiedSlots && typeof state.notifiedSlots === "object" && !Array.isArray(state.notifiedSlots)
-        ? state.notifiedSlots
-        : {},
+    notifiedIds: Array.isArray(state.notifiedIds) ? state.notifiedIds : [],
     sessionExpiredAlerted: Boolean(state.sessionExpiredAlerted),
   };
   writeFileSync(statePath, `${JSON.stringify(safeState, null, 2)}\n`, "utf8");
@@ -247,7 +212,6 @@ async function fetchEventsHtml(targetUrl, cookie) {
       "Accept-Language": "vi-VN,vi;q=0.9",
       Referer: DEFAULT_TARGET_URL,
     },
-    signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) {
     throw new Error(`Fetch IUH HTTP ${res.status}`);
@@ -265,7 +229,6 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
       session.reloginAttemptedThisRun = true;
       console.log("Phát hiện session hết hạn, đang thử tự động đăng nhập lại...");
       try {
-        const { reloginWithPlaywright } = await import("./auth-relogin.mjs");
         const freshCookie = await reloginWithPlaywright();
         if (freshCookie) {
           session.cookie = freshCookie.trim();
@@ -280,12 +243,9 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
   }
 
   const { hasTable, events } = parsed;
-  const quietHours = !forceReport && isQuietHoursVn();
 
   if (!hasTable) {
-    if (quietHours) {
-      console.log("Session hết hạn trong khung giờ nghỉ 01:00-07:00 VN (bỏ qua cảnh báo Discord).");
-    } else if (!state.sessionExpiredAlerted || forceReport) {
+    if (!state.sessionExpiredAlerted || forceReport) {
       await sendDiscord(webhookUrl, {
         content: [
           "⚠️ **[IUH ĐRL Watcher] Session đã hết hạn hoặc tự động đăng nhập lại thất bại**",
@@ -318,76 +278,33 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
     return { stop: true };
   }
 
-  if (quietHours) {
-    console.log("Khung giờ nghỉ 01:00-07:00 VN: bỏ qua gửi thông báo sự kiện.");
-    return { stop: true };
-  }
-
-  let slotsStateDirty = false;
-  for (const ev of events) {
-    if (state.notifiedIds.includes(ev.id) && (!ev.isAvailable || ev.slots?.remaining === 0)) {
-      if (state.notifiedSlots[ev.id] !== 0) {
-        state.notifiedSlots[ev.id] = 0;
-        slotsStateDirty = true;
-      }
-    }
-  }
-
-  const eligibleEvents = events.filter(isEligibleEvent);
-  const newEvents = eligibleEvents.filter((ev) => !state.notifiedIds.includes(ev.id));
-  const slotChangedEvents = eligibleEvents.filter(
-    (ev) =>
-      state.notifiedIds.includes(ev.id) &&
-      hasSignificantSlotChange(state.notifiedSlots[ev.id], ev.slots)
-  );
-
-  if (newEvents.length > 0 || slotChangedEvents.length > 0) {
+  const openEvents = events.filter((ev) => ev.isAvailable);
+  const newEvents = openEvents.filter((ev) => !state.notifiedIds.includes(ev.id));
+  if (newEvents.length > 0) {
     const newIdsSet = new Set(newEvents.map((ev) => ev.id));
-    const changedSlotsMap = new Map(
-      slotChangedEvents.map((ev) => [ev.id, state.notifiedSlots[ev.id]])
-    );
-    const notifyEvents = [...newEvents, ...slotChangedEvents];
     await sendDiscord(
       webhookUrl,
-      buildDiscordEmbedPayload(notifyEvents, {
-        newIdsSet,
-        changedSlotsMap,
-        targetUrl,
-        isForceReport: false,
-      })
+      buildDiscordEmbedPayload(openEvents, { newIdsSet, targetUrl, isForceReport: false })
     );
     state.notifiedIds.push(...newIdsSet);
-    for (const ev of notifyEvents) {
-      if (ev.slots) state.notifiedSlots[ev.id] = ev.slots.remaining;
-    }
     saveState(statePath, state);
-    console.log(
-      `Đã gửi Discord Embed: ${newEvents.length} mới, ${slotChangedEvents.length} đổi slot (${eligibleEvents.length} hợp lệ).`
-    );
+    console.log(`Đã gửi Discord Embed cho ${newEvents.length} sự kiện mới (${openEvents.length} đang mở).`);
   } else {
-    if (slotsStateDirty) saveState(statePath, state);
-    console.log(
-      `Keep-alive OK (${eligibleEvents.length}/${events.length} sự kiện hợp lệ, không có mới/đổi slot).`
-    );
+    console.log(`Keep-alive OK (${openEvents.length}/${events.length} sự kiện đang mở, không có mới).`);
   }
 
   return { stop: false };
-}
-
-function parseEnvMs(rawValue, fallback, minValue = 0) {
-  if (rawValue === undefined || rawValue === "") return fallback;
-  const parsed = Number(rawValue);
-  return Number.isFinite(parsed) ? Math.max(minValue, parsed) : fallback;
 }
 
 async function main() {
   const targetUrl = (process.env.TARGET_URL || DEFAULT_TARGET_URL).trim();
   const webhookUrl = (process.env.DISCORD_WEBHOOK_URL || "").trim();
   const forceReport = process.env.FORCE_REPORT === "true";
-  const singleShot = forceReport || isQuietHoursVn();
-  const pollDurationMs = singleShot ? 0 : parseEnvMs(process.env.POLL_DURATION_MS, 240000);
-  const pollIntervalMs = parseEnvMs(process.env.POLL_INTERVAL_MS, 15000, 1000);
-  const pollJitterMs = parseEnvMs(process.env.POLL_JITTER_MS, 5000);
+  const daytime = isDaytimeVn();
+  const singleShot = forceReport || !daytime;
+  const pollDurationMs = singleShot ? 0 : Math.max(0, Number(process.env.POLL_DURATION_MS ?? 270000));
+  const pollIntervalMs = Math.max(1000, Number(process.env.POLL_INTERVAL_MS ?? 35000));
+  const pollJitterMs = Math.max(0, Number(process.env.POLL_JITTER_MS ?? 5000));
 
   const session = {
     cookie: loadInitialCookie(),
@@ -404,10 +321,6 @@ async function main() {
   const rawState = JSON.parse(readFileSync(statePath, "utf8"));
   const state = {
     notifiedIds: Array.isArray(rawState.notifiedIds) ? rawState.notifiedIds : [],
-    notifiedSlots:
-      rawState.notifiedSlots && typeof rawState.notifiedSlots === "object" && !Array.isArray(rawState.notifiedSlots)
-        ? rawState.notifiedSlots
-        : {},
     sessionExpiredAlerted: Boolean(rawState.sessionExpiredAlerted),
   };
 
@@ -434,11 +347,10 @@ async function main() {
       if (singleShot) break;
     }
 
-    const jitter = pollJitterMs > 0 ? Math.floor(Math.random() * (pollJitterMs + 1)) : 0;
-    const waitMs = pollIntervalMs + jitter;
     const remainingMs = deadline - Date.now();
-    if (remainingMs <= waitMs) break;
-    await sleep(waitMs);
+    if (remainingMs < 1000) break;
+    const jitter = pollJitterMs > 0 ? Math.floor(Math.random() * (pollJitterMs + 1)) : 0;
+    await sleep(Math.min(pollIntervalMs + jitter, remainingMs));
   }
 
   if (!anySuccess) {
