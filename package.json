@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "watch": "node watcher.mjs",
+    "sync:schedule": "node sync-schedule.mjs",
     "test": "node test-logic.mjs"
   },
   "dependencies": {

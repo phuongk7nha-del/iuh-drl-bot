@@ -1,0 +1,382 @@
+<div class="col-md-10 col-xs-12" bis_skin_checked="1">
+    <div class="box-df" bis_skin_checked="1">
+        <div class="portlet" bis_skin_checked="1">
+            <div class="portlet-title" bis_skin_checked="1">
+                <div class="caption" bis_skin_checked="1">
+                    <span class="caption-subject bold" lang="lichtheotuan-pagetitle">Lịch học, lịch thi theo tuần</span>
+                </div>
+                <div class="actions" bis_skin_checked="1">
+                    <div class="mt-radio-inline" style="width: 255px;float: left;padding: 5px 0px 0px 0px;" bis_skin_checked="1">
+                        <label class="mt-radio" style="padding-left: 25px;margin-bottom: 0px;">
+                            <input checked="checked" id="rdoLoaiLich" name="rdoLoaiLich" type="radio" value="0"> <label lang="lichtheotuan-tatca">Tất cả</label>
+                            <span></span>
+                        </label>
+                        <label class="mt-radio" style="padding-left: 25px;margin-bottom: 0px;">
+                            <input id="rdoLoaiLich" name="rdoLoaiLich" type="radio" value="1"> <label lang="lichtheotuan-lichhoc">Lịch học</label>
+                            <span></span>
+                        </label>
+                        <label class="mt-radio" style="padding-left: 25px;margin-bottom: 0px;">
+                            <input id="rdoLoaiLich" name="rdoLoaiLich" type="radio" value="2"> <label lang="lichtheotuan-lichthi">Lịch thi</label>
+                            <span></span>
+                        </label>
+                    </div>
+                    <span style="" class="k-widget k-datepicker k-header"><span class="k-picker-wrap k-state-default"><input id="dateNgayXemLich" name="dateNgayXemLich" type="text" value="14/12/2026" data-role="datepicker" class="k-input" role="combobox" aria-expanded="false" aria-owns="dateNgayXemLich_dateview" aria-disabled="false" style="width: 100%;" fdprocessedid="zzpssw"><span unselectable="on" class="k-select" aria-label="select" role="button" aria-controls="dateNgayXemLich_dateview"><span class="k-icon k-i-calendar"></span></span></span></span><script>
+	jQuery(function(){jQuery("#dateNgayXemLich").kendoDatePicker({"format":"dd/MM/yyyy","min":new Date(1900,0,1,0,0,0,0),"max":new Date(2099,11,31,0,0,0,0)});});
+</script>
+                    <a href="javascript:;" class="btn btn-action" id="btn_HienTai" lang="lichtheotuan-hientai-button">
+                        <i class="fa fa-calendar" aria-hidden="true"></i>
+                        Hiện tại
+                    </a>
+                    <a href="javascript:;" class="btn btn-action" id="btn_InLich" onclick="PrintElem()" lang="lichtheotuan-print-button">
+                        <i class="fa fa-print" aria-hidden="true"></i>
+                        In lịch
+                    </a>
+                    <a href="javascript:;" class="btn btn-action" id="btn_TroVe" lang="lichtheotuan-back-button">
+                        <i class="fa fa-angle-left" aria-hidden="true"></i>
+                        Trở về
+                    </a>
+                    <a href="javascript:;" class="btn btn-action" id="btn_Tiep" lang="lichtheotuan-next-button">
+                        Tiếp
+                        <i class="fa fa-angle-right" aria-hidden="true"></i>
+                    </a>
+                    <a href="javascript:;" class="btn btn-action" id="full-table">
+                        <span class="glyphicon glyphicon-resize-full" aria-hidden="true"></span>
+                    </a>
+                </div>
+            </div>
+            <div id="viewLichTheoTuan" bis_skin_checked="1">
+<style>
+    .box-zoom a {
+        font-size: 11px;
+        padding: 2px 5px;
+        margin-top: 15px !important;
+        width: 100%;
+    }
+
+        .box-zoom a:hover {
+            background-color: #f36a5a !important;
+            border-color: red !important;
+        }
+
+        .box-zoom a.btn-lms {
+            background-color: #ff851b !important;
+            border: 1px solid #ff851b !important;
+            border-radius: 4px !important;
+            margin-top: 5px !important;
+            color: white !important;
+        }
+
+            .box-zoom a.btn-lms:hover {
+                background-color: #e65c00 !important;
+                border-color: #e65c00 !important;
+                color: white !important;
+            }
+
+    .box-zoom i {
+        font-size: 11px !important;
+    }
+
+    .tooltip > .tooltip-inner {
+        border: 1px solid #c1c1c1;
+        padding: 10px;
+        max-width: 450px;
+        color: black;
+        text-align: left;
+        background-color: rgba(255, 255, 200,1);
+        background: rgba(255, 255, 200,1);
+        opacity: 1;
+        filter: alpha(opacity=100);
+        border-radius: 6px !important;
+        box-shadow: 3px 2px 4px 0px #c7c3c3;
+    }
+
+    .tooltip > .tooltip-arrow {
+        border-bottom-color: black;
+    }
+
+    .color-lichthi-chinhthuc {
+        background-color: #e8ffe1 !important;
+        border: 1px solid #c9d0db !important;
+    }
+    /*#region Menu */
+    .wp-menu-hover {
+        text-align: right;
+        color: #003763;
+    }
+
+        .wp-menu-hover .btn-func {
+            display: inline-block;
+            border: 1px solid #d9dee4;
+            width: 15px;
+            height: 20px;
+            text-align: center;
+            justify-content: center;
+            border-radius: 3px !important;
+            cursor: pointer;
+            position: relative;
+            background-color: #fff;
+        }
+
+            .wp-menu-hover .btn-func .sub-menu {
+                position: absolute;
+                left: 10px;
+                background-color: #fff;
+                border: 1px solid #eee;
+                list-style: none;
+                padding-left: 0;
+                box-shadow: 0 0 15px 1px rgb(69 65 78 / 20%);
+                margin-bottom: 0;
+                padding: 10px;
+                width: 180px;
+                visibility: hidden;
+                transition: 0.2s;
+                z-index: 10;
+                opacity: 0;
+                transition: visibility 0s, opacity 0.2s linear;
+                text-align: left;
+            }
+
+            .wp-menu-hover .btn-func:hover .sub-menu {
+                opacity: 1;
+                visibility: visible;
+                border-radius: 5px !important;
+            }
+
+    .sub-menu li {
+        padding: 3px 0;
+        font-size: 14px;
+    }
+    /*#endregion Menu */
+</style>
+
+    <div class="table-responsive" bis_skin_checked="1">
+        <table class="fl-table table table-bordered text-center no-footer dtr-inline" width="100%" role="grid">
+            <thead>
+                <tr role="row">
+                    <th lang="lichtheotuan-cahoc">Ca học</th>
+                    <th><span lang="lichtheotuan-mon">Thứ 2</span><br>14/12/2026</th>
+                    <th><span lang="lichtheotuan-tue">Thứ 3</span><br>15/12/2026</th>
+                    <th><span lang="lichtheotuan-wed">Thứ 4</span><br>16/12/2026</th>
+                    <th><span lang="lichtheotuan-thu">Thứ 5</span><br>17/12/2026</th>
+                    <th><span lang="lichtheotuan-fri">Thứ 6</span><br>18/12/2026</th>
+                    <th><span lang="lichtheotuan-sat">Thứ 7</span><br>19/12/2026</th>
+                    <th><span lang="lichtheotuan-sun">Chủ nhật</span><br>20/12/2026</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr role="row">
+                    <td style="height:150px" lang="lichtheotuan-buoisang"><b>Sáng</b></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                </tr>
+                <tr role="row">
+                    <td style="height:150px" lang="lichtheotuan-buoichieu"><b>Chiều</b></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                </tr>
+                <tr role="row">
+                    <td style="height:150px" lang="lichtheotuan-buoitoi"><b>Tối</b></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                        <td style="height:150px"></td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+    <div class="tableGC" bis_skin_checked="1">
+
+        <ul>
+            <li>
+                <span class="colorSTLichHoc"></span><label lang="lichtheotuan-lichhoc">Lịch học lý thuyết</label>
+            </li>
+            <li>
+                <span class="colorSTLichHoc" style="background-color: #71cb35; border-color: #c9d0db"></span><label lang="lichtheotuan-lichhoconline">Lịch học thực hành</label>
+            </li>
+            <li>
+                <span class="colorSTLichHoc" style="background-color:#92d6ff;border-color: #1da1f2"></span><label lang="lichtheotuan-lichhoconline">Lịch học trực tuyến</label>
+            </li>
+            <li>
+                <span class="colorSTLichThi"></span><label lang="lichtheotuan-lichthi">Lịch thi</label>
+            </li>
+                        <li>
+                <span class="colorSTTamNgung"></span><label lang="lichtheotuan-lichtamngung">Lịch tạm ngưng</label>
+            </li>
+
+        </ul>
+    </div>
+<input id="firstDatePrevOffWeek" name="firstDatePrevOffWeek" type="hidden" value="07/12/2026">
+<input id="firstDateOffWeek" name="firstDateOffWeek" type="hidden" value="14/12/2026">
+<input id="firstDateNextOffWeek" name="firstDateNextOffWeek" type="hidden" value="21/12/2026">
+
+<script type="text/javascript">
+    $(document).ready(function () {
+        //Tooltips
+        $('[data-toggle="tooltip"]').tooltip();
+    });
+    function joinZoom(e) {
+
+        var joinZoomUrl = $(e).attr('data-joinZoomUrl');
+        var examUrl = $(e).attr('data-examUrl');
+        var idLichHoc = $(e).attr('data-idLichHoc');
+        var isLichHoc = $(e).attr('data-isLichHoc');
+
+        if (joinZoomUrl != null && joinZoomUrl != '') {
+            $.ajax({
+                type: "POST",
+                url: "/SinhVien/JoinZoomClass",
+                data: {
+                    param: { IDLichHoc: idLichHoc, IsLichHoc: isLichHoc}, joinUrl : joinZoomUrl
+                },
+                beforeSend: function () {
+                    loadingZoom();
+                },
+                success: function (data) {
+                    removeLoading();
+                    if (data != null && data.Code === "00") {
+                        window.open(joinZoomUrl, '_blank');
+                        //if (examUrl != '' && examUrl != null) {
+                        //    window.open(examUrl, '_blank');
+                        //}
+                    } else {
+                        showPopUpMessage(data.Message);
+                    }
+                },
+                fail: function (err) {
+                    removeLoading();
+                }
+            });
+        } else {
+            // <div hidden id="warningPhongHoc" name="warningPhongHoc" lang="lichtheotuan-warningPhongHoc">Phòng học chưa được khởi tạo</div>
+            var msgPhongHoc = document.getElementById('warningPhongHoc').innerHTML;
+            /*showPopUpMessage('Phòng học chưa được khởi tạo');*/
+            showPopUpMessage(msgPhongHoc);
+        }
+    }
+
+    function loadingZoom() {
+        var html = '<div id="loadingMask" class="k-loading-mask" style="width: 100%;height: 100%;top: 0px;left: 0px;z-index: 100000;display: block;background-color: #607d8b2b;"><i class="fa fa-spinner fa-pulse fa-3x fa-fw" style="position:absolute;top:10px;left:50%;color:#397FAE;margin-top:20%;margin-left:-45px;font-size:90px;"></i></div>';
+        $(html).appendTo(document.body);
+    }
+
+    function getThongTinGiangVien(e) {
+        var maGiangVien = $(e).attr('data-magiangvien');
+        var msgGVNotFound = document.getElementById('warningGVNotFound').innerHTML;
+        var popupTitle = document.getElementById('popupThongTinGV').innerHTML;
+        var popupHoTen = document.getElementById('popupHoTenGV').innerHTML;
+        var popupSDT = document.getElementById('popupSDTGV').innerHTML;
+        var popupEmail = document.getElementById('popupEmailGV').innerHTML;
+        $.dialog({
+
+            icon: 'fa fa-user-circle-o',
+            title: '<p id="p1" style="font-size: 18px;">' + popupTitle + '</p>',
+            content: function () {
+                var self = this;
+                return $.ajax({
+                    url: '/SinhVien/GetThongTinGiangVien',
+                    data: {
+                        param: { MaGiangVien: maGiangVien}
+                    },
+                    dataType: 'json',
+                    method: "POST"
+                }).done(function (data) {
+                    if (data != null) {
+                        let text = '';
+                        for (let i = 0; i < data.length; ++i) {
+                            text += '<p style="margin-bottom: 9px;">' + popupHoTen + ': <b>' + data[i].HoTen + '</b></p>';
+                                text += '<p style="margin-bottom: 4px;">' + popupSDT + ': <b>' + data[i].SoDienThoai + '</b></p>';
+                            text += '<p style="margin-bottom: 4px;">' + popupEmail + ': <b>' + data[i].Email + '</b></p>';
+                            if (i + 1 < data.length) {
+                                text += '<hr/>';
+                            }
+                        }
+                        self.setContent(text);
+                    }
+                }).fail(function () {
+                    /*self.setContent('Không tìm thấy thông tin');*/
+                    self.setContent(msgGVNotFound);
+                });
+
+            }
+        });
+
+    }
+
+    function removeLoading() {
+        $( "#loadingMask" ).remove();
+    }
+    function showPopUpMessage(message) {
+        $('<div id="boxes" style="height: inherit !important;"><div id="dialog" class="window" style="height: inherit !important;position: fixed; width:350px; top: 50%; left: 50%; transform: translate(-50%, -50%); display: block;padding-bottom: 15px;"><div class="content"></div><div class="text-center"><button onclick="closePopup()" class="btn btn-sm btn-save">Đóng</button></div></div><div id="mask" style="width: 100%; height: 100vh; display: block; opacity: 0.9;"></div></div>').appendTo(document.body);
+        $('#boxes .content').html('<b>' + message + '</b>');
+    }
+        function themMoiGhiNhanSoDauBai(idLichHoc) {
+        $.ajax({
+            url: "/SinhVien/SDB_AddGhiNhanSoDauBai",
+            type: 'GET',
+            dataType: 'html',
+            data: {
+                pIDLichHoc: idLichHoc
+            },
+            success: function (data) {
+                $.confirm({
+                    title: 'Thêm mới sổ đầu bài',
+                    boxWidth: '750px',
+                    useBootstrap: false,
+                    content: data,
+                    buttons: {
+                        cancel: {
+                            text: 'Hủy',
+                            btnClass: "hidden button-cancel-popupAddEdit"
+                        }
+                    }
+                });
+            },
+        });
+    }
+    function xemChiTietDanhSachLichHoc(idLichHoc) {
+    $.ajax({
+        url: "/SinhVien/SDB_DanhSachLichHoc",
+        type: 'GET',
+        dataType: 'html',
+        data: {
+            pIDLichHoc: idLichHoc
+        },
+        success: function (data) {
+            $.confirm({
+                title: 'Danh sách lịch học',
+                boxWidth: '750px',
+                useBootstrap: false,
+                content: data,
+                buttons: {
+                    cancel: {
+                        text: 'Hủy',
+                        btnClass: "hidden button-cancel-popupDS"
+                    }
+                }
+            });
+        },
+    });
+}
+</script>
+
+<script type="text/javascript" src="/Scripts/lang/lang.js"></script></div>
+            <div style="margin-top: 7px;" id="viewDsCamThi" bis_skin_checked="1">
+
+
+</div>
+        </div>
+    </div>
+</div>

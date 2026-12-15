@@ -1,5 +1,6 @@
 import assert from "node:assert";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,7 +11,9 @@ import {
   buildDiscordEmbedPayload,
   loadSchedule,
   isDaytimeVn,
+  isNotifyWindowVn,
 } from "./watcher.mjs";
+import { parseWeeklyScheduleHtml } from "./sync-schedule.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schedule = JSON.parse(readFileSync(path.join(__dirname, "schedule.json"), "utf8"));
@@ -129,5 +132,150 @@ assert.strictEqual(isDaytimeVn(new Date("2026-12-01T00:00:00Z")), true);  // 07:
 assert.strictEqual(isDaytimeVn(new Date("2026-12-01T14:29:00Z")), true);  // 21:29 VN
 assert.strictEqual(isDaytimeVn(new Date("2026-12-01T14:30:00Z")), false); // 21:30 VN
 assert.strictEqual(isDaytimeVn(new Date("2026-12-01T23:59:00Z")), false); // 06:59 VN
+
+// 7. isNotifyWindowVn boundaries (07:00 - 00:59 VN; quiet 01:00 - 06:59 VN)
+assert.strictEqual(isNotifyWindowVn(new Date("2026-12-01T17:00:00Z")), true);  // 00:00 VN
+assert.strictEqual(isNotifyWindowVn(new Date("2026-12-01T17:59:00Z")), true);  // 00:59 VN
+assert.strictEqual(isNotifyWindowVn(new Date("2026-12-01T18:00:00Z")), false); // 01:00 VN
+assert.strictEqual(isNotifyWindowVn(new Date("2026-12-01T23:59:00Z")), false); // 06:59 VN
+assert.strictEqual(isNotifyWindowVn(new Date("2026-12-01T00:00:00Z")), true);  // 07:00 VN
+assert.strictEqual(isNotifyWindowVn(new Date("2026-12-01T16:59:00Z")), true);  // 23:59 VN
+
+// 8. parseWeeklyScheduleHtml on mocks (empty cells + hidden week anchors + login page)
+const mockWeekHtml = readFileSync(path.join(__dirname, "mocks", "sv-schedule-week.html"), "utf8");
+const mockWeekJsonHtml = readFileSync(path.join(__dirname, "mocks", "sv-lich-theo-tuan.json"), "utf8");
+const mockLoginHtml = readFileSync(path.join(__dirname, "mocks", "sv-login.html"), "utf8");
+
+for (const html of [mockWeekHtml, mockWeekJsonHtml]) {
+  const parsedWeek = parseWeeklyScheduleHtml(html);
+  assert.strictEqual(parsedWeek.hasTable, true);
+  assert.deepStrictEqual(parsedWeek.items, []);
+  assert.strictEqual(parsedWeek.prevWeek, "07/12/2026");
+  assert.strictEqual(parsedWeek.currentWeek, "14/12/2026");
+  assert.strictEqual(parsedWeek.nextWeek, "21/12/2026");
+}
+assert.strictEqual(parseWeeklyScheduleHtml(mockLoginHtml).hasTable, false);
+
+// 9. parseWeeklyScheduleHtml on inline fixture (theory, makeup, exam, suspended) + conflict check
+const fixtureWeekHtml = `
+<table class="fl-table">
+  <thead>
+    <tr>
+      <th>Ca học</th>
+      <th>Thứ 2<br>14/12/2026</th>
+      <th>Thứ 3<br>15/12/2026</th>
+      <th>Thứ 4<br>16/12/2026</th>
+      <th>Thứ 5<br>17/12/2026</th>
+      <th>Thứ 6<br>18/12/2026</th>
+      <th>Thứ 7<br>19/12/2026</th>
+      <th>Chủ nhật<br>20/12/2026</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td lang="lichtheotuan-buoisang"><b>Sáng</b></td>
+      <td>
+        <div class="content colorSTLichHoc">
+          <b>Khí cụ điện (LT)</b><br>Tiết: 3 - 4<br>Phòng: X11.02<br>GV: TS Bạch Thanh Quý
+        </div>
+      </td>
+      <td>
+        <div class="content colorSTTamNgung">
+          <b>Môn tạm ngưng</b><br>Tiết: 1 - 3<br>Phòng: X11.01
+        </div>
+      </td>
+      <td></td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <td lang="lichtheotuan-buoichieu"><b>Chiều</b></td>
+      <td></td>
+      <td>
+        <div class="content">
+          <b>Ngôn ngữ C (Học bù)</b><br>13:00 - 15:00<br>Phòng: X14.03<br>Giảng viên: TS Nguyễn Chí Cường
+        </div>
+      </td>
+      <td>
+        <div class="content color-lichthi-chinhthuc">
+          <b>Máy điện</b><br>Tiết: 7 - 9<br>Phòng: H4.01
+        </div>
+      </td>
+      <td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <td lang="lichtheotuan-buoitoi"><b>Tối</b></td>
+      <td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+</table>`;
+
+const parsedFixture = parseWeeklyScheduleHtml(fixtureWeekHtml);
+assert.strictEqual(parsedFixture.hasTable, true);
+assert.strictEqual(parsedFixture.items.length, 3);
+
+assert.deepStrictEqual(parsedFixture.items[0], {
+  day: 2,
+  subject: "Khí cụ điện (LT)",
+  room: "X11.02",
+  lecturer: "TS Bạch Thanh Quý",
+  start: "08:10",
+  end: "09:50",
+  start_date: "2026-12-14",
+  end_date: "2026-12-14",
+  type: "theory",
+  session: "Sáng",
+});
+assert.strictEqual(parsedFixture.items[1].type, "makeup");
+assert.strictEqual(parsedFixture.items[1].start, "13:00");
+assert.strictEqual(parsedFixture.items[1].end, "15:00");
+assert.strictEqual(parsedFixture.items[2].type, "exam");
+assert.strictEqual(parsedFixture.items[2].subject, "[Lịch thi] Máy điện");
+assert.strictEqual(parsedFixture.items[2].start, "12:30");
+assert.strictEqual(parsedFixture.items[2].end, "15:00");
+
+const dynamicSchedule = { buffer_minutes: 30, weekly_classes: parsedFixture.items };
+assert.strictEqual(
+  findScheduleConflict(parseModalDetails("- Thời gian: 08h30 - 10h00 ngày 14/12/2026"), dynamicSchedule)?.subject,
+  "Khí cụ điện (LT)"
+);
+assert.strictEqual(
+  findScheduleConflict(parseModalDetails("- Thời gian: 07h00 - 09h00 ngày 15/12/2026"), dynamicSchedule),
+  null,
+  "Suspended class must be ignored"
+);
+assert.strictEqual(
+  findScheduleConflict(parseModalDetails("- Thời gian: 13h30 - 14h30 ngày 15/12/2026"), dynamicSchedule)?.type,
+  "makeup"
+);
+assert.strictEqual(
+  findScheduleConflict(parseModalDetails("- Thời gian: 13h00 - 14h30 ngày 16/12/2026"), dynamicSchedule)?.type,
+  "exam"
+);
+
+// 10. loadSchedule priority: SCHEDULE_JSON > dynamic-schedule.json > fallback schedule.json
+const tmpDir = mkdtempSync(path.join(os.tmpdir(), "iuh-drl-test-"));
+try {
+  const staticPath = path.join(tmpDir, "schedule.json");
+  const dynamicPath = path.join(tmpDir, "dynamic-schedule.json");
+  writeFileSync(staticPath, JSON.stringify({ buffer_minutes: 30, weekly_classes: [{ subject: "Static" }] }));
+  writeFileSync(dynamicPath, JSON.stringify({ buffer_minutes: 20, weekly_classes: [{ subject: "Dynamic" }] }));
+
+  assert.strictEqual(loadSchedule("", { dynamicPath, staticPath }).weekly_classes[0].subject, "Dynamic");
+  assert.strictEqual(
+    loadSchedule(JSON.stringify({ buffer_minutes: 10, weekly_classes: [{ subject: "Env" }] }), {
+      dynamicPath,
+      staticPath,
+    }).weekly_classes[0].subject,
+    "Env"
+  );
+
+  writeFileSync(dynamicPath, "{corrupt-json");
+  assert.strictEqual(loadSchedule("", { dynamicPath, staticPath }).weekly_classes[0].subject, "Static");
+  assert.strictEqual(
+    loadSchedule("", { dynamicPath: path.join(tmpDir, "missing.json"), staticPath }).weekly_classes[0].subject,
+    "Static"
+  );
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true });
+}
 
 console.log("All checks passed!");

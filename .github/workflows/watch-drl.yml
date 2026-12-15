@@ -36,6 +36,17 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install chromium --with-deps
 
+      - name: Sync student schedule
+        continue-on-error: true
+        env:
+          IUH_USER: ${{ secrets.IUH_USER }}
+          IUH_PASS: ${{ secrets.IUH_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+          SCHEDULE_JSON: ${{ secrets.SCHEDULE_JSON }}
+        run: node ./sync-schedule.mjs
+
       - name: Run DRL watcher
         env:
           TARGET_URL: ${{ secrets.TARGET_URL }}

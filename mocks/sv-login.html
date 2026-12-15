@@ -1,0 +1,122 @@
+<div class="authfy-panel panel-login active" bis_skin_checked="1">
+<form action="/sinh-vien-dang-nhap.html" autocomplete="new-password" class="form-login" data-ajax="true" data-ajax-failure="onAjaxFailure" data-ajax-loading="#ajaxLoading" data-ajax-success="onAjaxSuccess" id="form-login" method="post"><input name="__RequestVerificationToken" type="hidden" value="6D8fOxf8Wx1YLQGdvEHblSILaCoTH16RwGluBB4BUsufi2uQeHG6bZc6qJfGStOPIdd6oD1le4SHzkemDbFZj-z9-DDuLNVmf0Dls_BtB981"><input id="SSOData" name="SSOData" type="hidden" value="">                                    <input asp-for="ReturnUrl" type="hidden">
+                                    <div class="form-login" bis_skin_checked="1">
+                                        <div class="text-center" bis_skin_checked="1">
+                                            <img src="/Content/loginnews/images/congthongtinsinhvien.png" style="max-width: 100%;max-height: 95px;">
+                                        </div>
+                                        <h4 lang="loginnews-pagetitle">ĐĂNG NHẬP HỆ THỐNG</h4>
+                                        <div class="group" bis_skin_checked="1">
+                                            <input autocomplete="new-password" class="input" id="UserName" lang="langnews_user_placeholder" name="UserName" placeholder="Nhập mã sinh viên" required="required" type="text" value="" fdprocessedid="55m9qm">
+                                            <input autocomplete="new-password" class="input" id="Password" lang="langnews_pwd_placeholder" name="Password" placeholder="Nhập mật khẩu" required="required" type="password" fdprocessedid="e344xq">
+
+                                                <div class="text-end" bis_skin_checked="1">
+                                                    <label> <input id="IsSinhVienDaTotNghiep" name="IsSinhVienDaTotNghiep" type="checkbox" value="true"><input name="IsSinhVienDaTotNghiep" type="hidden" value="false"> Đã tốt nghiệp</label>
+                                                </div>
+
+
+                                                <div bis_skin_checked="1">
+                                                    <div class="box-captcha" bis_skin_checked="1"><style>.box-captcha{position:relative;height:37px}.box-captcha br{display:none}.box-captcha img{height:37px;position:absolute;top:0;left:160px}.box-captcha input{height:37px;position:absolute;left:0;top:0;width:125px;text-align:center}.box-captcha a{position:absolute;background:url(/Content/images/refresh.png) no-repeat;left:129px;top:7px;height:24px;width:24px;cursor:pointer;text-indent:-99965px;display:inherit!important}</style><div class="captchaContainer_dffe6" bis_skin_checked="1"><img border="0" class=" captcha-input imgcaptcha_dffe6" float="left" href="javascript:void(0)" id="newcaptcha" src="/WebCommon/GetCaptcha" style="padding-right: 5px; max-height: 35px"></div><input class="captcha-input txtcaptcha_dffe6" id="Captcha" name="Captcha" placeholder="Nhập mã" type="text" fdprocessedid="r650od"><a href="javascript:void(0)" class="captcharefresh refreshNewCaptcha_dffe6"></a><script>$(function(){$('.refreshNewCaptcha_dffe6').click(function(e){var a=$('.imgcaptcha_dffe6'),n=a.attr('src');n=n.replace(/(.*?)\?r=\d+\.\d+$/,'$1'),'undefined'!=typeof console&&console.log(n);var c=new Image;$(c).load(function(){a.prev('.captchaContainer_dffe6').empty().append(c)}),$('.imgcaptcha_dffe6').attr('src',n+'?r='+Math.random()),e.preventDefault()})});</script></div>
+
+                                                    <div class="clearfix" bis_skin_checked="1"></div>
+                                                </div>
+
+
+                                            
+                                        </div>
+                                        <input type="submit" class="button" value="Đăng nhập" fdprocessedid="g42efu">
+
+
+
+
+                                        <style>
+                                            .box-download-title {
+                                                margin: 12px 0;
+                                                text-align: center;
+                                            }
+
+                                                .box-download-title span {
+                                                    font-size: 15px;
+                                                    color: #1c67da;
+                                                }
+
+                                            .box-btn-flex {
+                                                display: flex;
+                                                align-items: center;
+                                                justify-content: center;
+                                                gap: 10px;
+                                            }
+
+                                            .box-btn-guide {
+                                                text-align: center;
+                                                background-color: #25c7ca;
+                                                border-radius: 8px;
+                                                margin: 12px 0;
+                                            }
+
+                                                .box-btn-guide a {
+                                                    line-height: 3;
+                                                    color: #fff;
+                                                    font-weight: bold;
+                                                }
+
+                                            .form-wrap {
+                                                min-height: 705px !important;
+                                            }
+
+                                            .bg-form {
+                                                min-height: 705px !important;
+                                            }
+                                        </style>
+
+
+
+                                        <div class="message-notification" bis_skin_checked="1">
+    <div id="flash-messages" class="alert-message" style="display:none;" bis_skin_checked="1">
+         <div class="img-massage-box" bis_skin_checked="1"><p></p></div>
+        <a class="close" href="#">
+            <img src="/Content/login/images/close.png" title="Close" alt="close" style="margin-top: 0px;">
+        </a>
+    </div>
+</div>
+<script type="text/javascript">
+    $(function () {
+        $("#flash-messages").flashMessage();
+    });
+</script>
+                                    </div>
+</form>
+                                
+
+                                        <div class="form-footer" bis_skin_checked="1">
+                                            <span class="create"><a href="#" data-panel=".panel-tracuu" class="lnk-toggler" style="">Dành cho phụ huynh</a></span>
+                                        </div>
+
+                                <div class="box-download-app" bis_skin_checked="1">
+                                        <div class="box-download-title" bis_skin_checked="1">
+                                            <span lang="loginnews-box-download-title">Tải App Mobile sinh viên:</span>
+                                        </div>
+                                        <div class="linktaiapp" style="display: flex; justify-content: space-evenly" bis_skin_checked="1">
+                                            <div class="qr_ungdung" bis_skin_checked="1">
+                                                <img src="/Content/images/img_qr_oneuni.png" style="width: 98px; height: 98px; object-fit: contain; border-radius: 0.5rem !important;">
+                                            </div>
+                                            <div class="down_ungdung" bis_skin_checked="1">
+                                                <div class="app_store" style="margin-bottom: 5px" bis_skin_checked="1">
+                                                    <a href="https://apps.apple.com/us/app/oneuni/id1673685126" target="_blank">
+                                                        <img alt="" src="/Content/FormLoginNew/assets/img/Icon/store_appstore.svg">
+                                                    </a>
+                                                </div>
+                                                <div class="app_android" bis_skin_checked="1">
+                                                    <a href="https://play.google.com/store/apps/details?id=vn.com.oneuni" target="_blank">
+                                                        <img alt="" src="/Content/FormLoginNew/assets/img/Icon/google_play.svg">
+                                                    </a>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div class="box-btn-guide" bis_skin_checked="1">
+                                            <a href="https://oneuni.com.vn" target="_blank">Hướng dẫn sử dụng App OneUni</a>
+                                        </div>
+
+                                </div>
+
+                            </div>

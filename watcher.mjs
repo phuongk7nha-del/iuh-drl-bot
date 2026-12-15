@@ -12,10 +12,17 @@ const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SESSION_CACHE_DIR = path.join(__dirname, ".session-cache");
 const SESSION_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "cookie.txt");
+const DYNAMIC_SCHEDULE_PATH = path.join(__dirname, "dynamic-schedule.json");
+const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
 
 export function isDaytimeVn(now = new Date()) {
   const vnMinutes = ((now.getUTCHours() + 7) % 24) * 60 + now.getUTCMinutes();
   return vnMinutes >= 7 * 60 && vnMinutes < 21 * 60 + 30;
+}
+
+export function isNotifyWindowVn(now = new Date()) {
+  const vnHour = (now.getUTCHours() + 7) % 24;
+  return vnHour >= 7 || vnHour < 1;
 }
 
 // Load pure parser/schedule functions from content.js (classic MV3 script) without duplicating logic
@@ -27,7 +34,10 @@ function loadContentHelpers() {
 
 export const { parseModalDetails, findScheduleConflict, findRegisterControl } = loadContentHelpers();
 
-export function loadSchedule(envSchedule = process.env.SCHEDULE_JSON) {
+export function loadSchedule(
+  envSchedule = process.env.SCHEDULE_JSON,
+  { dynamicPath = DYNAMIC_SCHEDULE_PATH, staticPath = STATIC_SCHEDULE_PATH } = {}
+) {
   if (envSchedule && envSchedule.trim()) {
     try {
       return JSON.parse(envSchedule);
@@ -35,7 +45,18 @@ export function loadSchedule(envSchedule = process.env.SCHEDULE_JSON) {
       throw new Error("SCHEDULE_JSON không phải JSON hợp lệ");
     }
   }
-  return JSON.parse(readFileSync(path.join(__dirname, "schedule.json"), "utf8"));
+  if (dynamicPath && existsSync(dynamicPath)) {
+    try {
+      const dynamic = JSON.parse(readFileSync(dynamicPath, "utf8"));
+      if (Array.isArray(dynamic?.weekly_classes)) {
+        return dynamic;
+      }
+      console.warn("[watcher] dynamic-schedule.json thiếu weekly_classes, fallback sang schedule.json");
+    } catch {
+      console.warn("[watcher] dynamic-schedule.json lỗi JSON, fallback sang schedule.json");
+    }
+  }
+  return JSON.parse(readFileSync(staticPath, "utf8"));
 }
 
 function loadInitialCookie() {
@@ -281,6 +302,12 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
   const openEvents = events.filter((ev) => ev.isAvailable);
   const newEvents = openEvents.filter((ev) => !state.notifiedIds.includes(ev.id));
   if (newEvents.length > 0) {
+    if (!isNotifyWindowVn()) {
+      console.log(
+        `[watcher] Ngoài khung giờ thông báo (01:00 - 06:59 VN), tạm hoãn gửi ${newEvents.length} sự kiện mới.`
+      );
+      return { stop: false };
+    }
     const newIdsSet = new Set(newEvents.map((ev) => ev.id));
     await sendDiscord(
       webhookUrl,

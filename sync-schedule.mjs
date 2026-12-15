@@ -1,0 +1,339 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as cheerio from "cheerio";
+import { loginSvWithPlaywright } from "./auth-relogin.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SV_ORIGIN = "https://sv.iuh.edu.vn";
+const SCHEDULE_ENDPOINT = `${SV_ORIGIN}/SinhVien/GetDanhSachLichTheoTuan`;
+const SESSION_CACHE_DIR = path.join(__dirname, ".session-cache");
+const SV_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "sv-cookie.txt");
+const DYNAMIC_SCHEDULE_PATH = path.join(__dirname, "dynamic-schedule.json");
+const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const PERIOD_TIMES = {
+  1: ["06:30", "07:20"],
+  2: ["07:20", "08:10"],
+  3: ["08:10", "09:00"],
+  4: ["09:00", "09:50"],
+  5: ["10:00", "10:50"],
+  6: ["10:50", "11:40"],
+  7: ["12:30", "13:20"],
+  8: ["13:20", "14:10"],
+  9: ["14:10", "15:00"],
+  10: ["15:10", "16:00"],
+  11: ["16:00", "16:50"],
+  12: ["16:50", "17:40"],
+  13: ["18:00", "18:50"],
+  14: ["18:50", "19:40"],
+  15: ["19:40", "20:30"],
+  16: ["20:30", "21:20"],
+};
+
+const SESSION_WINDOWS = {
+  Sáng: ["06:30", "11:40"],
+  Chiều: ["12:30", "17:40"],
+  Tối: ["18:00", "21:20"],
+};
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+export function parseVnDate(ddmmyyyy) {
+  const m = String(ddmmyyyy || "").match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+  if (!m) return null;
+  const d = Number(m[1]);
+  const mo = Number(m[2]);
+  const y = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return null;
+  }
+  const vnDay = dt.getUTCDay() === 0 ? 8 : dt.getUTCDay() + 1;
+  return { iso: `${y}-${pad2(mo)}-${pad2(d)}`, vnDay };
+}
+
+export function formatVnDate(date = new Date()) {
+  const vn = new Date(date.getTime() + 7 * 60 * 60 * 1000);
+  return `${pad2(vn.getUTCDate())}/${pad2(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}`;
+}
+
+function addDaysVnDate(ddmmyyyy, days) {
+  const parsed = parseVnDate(ddmmyyyy);
+  if (!parsed) return "";
+  const [y, mo, d] = parsed.iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, mo - 1, d + days));
+  return `${pad2(dt.getUTCDate())}/${pad2(dt.getUTCMonth() + 1)}/${dt.getUTCFullYear()}`;
+}
+
+function detectSession(firstTd) {
+  const lang = (firstTd.attr("lang") || "").toLowerCase();
+  const txt = firstTd.text().trim().toLowerCase();
+  if (lang.includes("buoisang") || txt.includes("sáng")) return "Sáng";
+  if (lang.includes("buoichieu") || txt.includes("chiều")) return "Chiều";
+  if (lang.includes("buoitoi") || txt.includes("tối")) return "Tối";
+  return "Sáng";
+}
+
+function classifyCard(metaLower, textLower) {
+  if (metaLower.includes("tamngung") || textLower.includes("tạm ngưng")) return "suspended";
+  if (
+    metaLower.includes("lichthi") ||
+    metaLower.includes("#e8ffe1") ||
+    textLower.includes("lịch thi") ||
+    textLower.includes("phòng thi")
+  ) {
+    return "exam";
+  }
+  if (textLower.includes("học bù") || textLower.includes("lịch bù")) return "makeup";
+  if (
+    metaLower.includes("#92d6ff") ||
+    metaLower.includes("146, 214, 255") ||
+    textLower.includes("trực tuyến")
+  ) {
+    return "online";
+  }
+  if (
+    metaLower.includes("#71cb35") ||
+    metaLower.includes("113, 203, 53") ||
+    textLower.includes("thực hành")
+  ) {
+    return "practice";
+  }
+  return "theory";
+}
+
+function extractTimeRange(text, session) {
+  const timeMatch = text.match(/(\d{1,2})\s*[h:]\s*(\d{2})\s*[-–]\s*(\d{1,2})\s*[h:]\s*(\d{2})/i);
+  if (timeMatch) {
+    const [, sh, sm, eh, em] = timeMatch.map(Number);
+    if (sh <= 23 && eh <= 23 && sm <= 59 && em <= 59) {
+      return { start: `${pad2(sh)}:${pad2(sm)}`, end: `${pad2(eh)}:${pad2(em)}` };
+    }
+  }
+
+  const periodMatch = text.match(/Tiết\s*:?\s*(\d{1,2})\s*[-–]\s*(\d{1,2})/i);
+  if (periodMatch) {
+    const pStart = Number(periodMatch[1]);
+    const pEnd = Number(periodMatch[2]);
+    const startPair = PERIOD_TIMES[pStart];
+    const endPair = PERIOD_TIMES[pEnd];
+    if (startPair && endPair && pStart <= pEnd) {
+      return { start: startPair[0], end: endPair[1] };
+    }
+  }
+
+  const [start, end] = SESSION_WINDOWS[session] || SESSION_WINDOWS.Sáng;
+  return { start, end };
+}
+
+export function parseWeeklyScheduleHtml(html) {
+  const $ = cheerio.load(String(html || ""));
+  const table = $("table.fl-table").first();
+  if (table.length === 0) {
+    return { hasTable: false, items: [], prevWeek: "", currentWeek: "", nextWeek: "" };
+  }
+
+  const prevWeek = ($("#firstDatePrevOffWeek").val() || "").toString().trim();
+  const currentWeek = ($("#firstDateOffWeek").val() || "").toString().trim();
+  const nextWeek = ($("#firstDateNextOffWeek").val() || "").toString().trim();
+
+  const colDates = [];
+  table.find("thead tr th").each((idx, th) => {
+    if (idx === 0) return;
+    const headerText = ($(th).html() || $(th).text()).replace(/<[^>]+>/g, " ");
+    colDates[idx] = parseVnDate(headerText);
+  });
+
+  const items = [];
+  table.find("tbody tr").each((_, row) => {
+    const tds = $(row).find("td");
+    if (tds.length < 2) return;
+    const session = detectSession(tds.eq(0));
+
+    for (let col = 1; col < tds.length && col <= 7; col++) {
+      const colDate = colDates[col];
+      if (!colDate) continue;
+
+      const td = tds.eq(col);
+      if (!td.text().trim()) continue;
+
+      let cards = td.find(".content");
+      if (cards.length === 0) {
+        cards = td.children("div").filter((_, el) => Boolean($(el).text().trim()));
+      }
+      if (cards.length === 0) {
+        cards = td;
+      }
+
+      cards.each((__, cardEl) => {
+        const card = $(cardEl);
+        const cardHtml = (card.html() || "").replace(/<br\s*\/?>/gi, "\n");
+        const text = cheerio.load(cardHtml).text();
+        const lines = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        if (lines.length === 0) return;
+
+        const metaAttr = [
+          card.attr("class") || "",
+          card.attr("style") || "",
+          card.find("[class],[style]").map((i, el) => `${$(el).attr("class") || ""} ${$(el).attr("style") || ""}`).get().join(" "),
+        ]
+          .join(" ")
+          .toLowerCase();
+
+        const type = classifyCard(metaAttr, text.toLowerCase());
+        if (type === "suspended") return;
+
+        let subject = card.find("b, a, strong").first().text().trim() || lines[0];
+        if (type === "exam" && !/lịch thi/i.test(subject)) {
+          subject = `[Lịch thi] ${subject}`;
+        } else if (type === "makeup" && !/học bù/i.test(subject)) {
+          subject = `[Học bù] ${subject}`;
+        }
+
+        const { start, end } = extractTimeRange(text, session);
+        const roomMatch = text.match(/Phòng\s*:?\s*([^\r\n]+)/i);
+        const lecturerMatch = text.match(/(?:GV|Giảng viên)\s*:?\s*([^\r\n]+)/i);
+
+        items.push({
+          day: colDate.vnDay,
+          subject,
+          room: roomMatch ? roomMatch[1].trim() : "",
+          lecturer: lecturerMatch ? lecturerMatch[1].trim() : "",
+          start,
+          end,
+          start_date: colDate.iso,
+          end_date: colDate.iso,
+          type,
+          session,
+        });
+      });
+    }
+  });
+
+  return { hasTable: true, items, prevWeek, currentWeek, nextWeek };
+}
+
+function loadInitialSvCookie() {
+  const fromEnv = (process.env.SV_IUH_COOKIE || "").trim();
+  if (fromEnv) return fromEnv;
+  if (existsSync(SV_COOKIE_FILE)) {
+    return readFileSync(SV_COOKIE_FILE, "utf8").trim();
+  }
+  return "";
+}
+
+function saveSvCookie(cookieValue) {
+  const cleaned = (cookieValue || "").trim();
+  if (!cleaned) return;
+  mkdirSync(SESSION_CACHE_DIR, { recursive: true });
+  writeFileSync(SV_COOKIE_FILE, `${cleaned}\n`, "utf8");
+}
+
+// shortcut: POST field names pNgayHienTai/pLoaiLich inferred from portal convention; verify if live endpoint rejects
+async function fetchWeekHtml(dateStr, cookie) {
+  const body = new URLSearchParams({
+    pNgayHienTai: dateStr,
+    pLoaiLich: "0",
+  });
+  const res = await fetch(SCHEDULE_ENDPOINT, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      "User-Agent": BROWSER_UA,
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "X-Requested-With": "XMLHttpRequest",
+      Referer: `${SV_ORIGIN}/lich-theo-tuan.html`,
+    },
+    body: body.toString(),
+  });
+  if (!res.ok) {
+    throw new Error(`Fetch sv.iuh.edu.vn HTTP ${res.status}`);
+  }
+  return res.text();
+}
+
+function readBufferMinutes() {
+  if (!existsSync(STATIC_SCHEDULE_PATH)) return 30;
+  try {
+    const parsed = JSON.parse(readFileSync(STATIC_SCHEDULE_PATH, "utf8"));
+    const buf = Number(parsed?.buffer_minutes);
+    return Number.isFinite(buf) && buf >= 0 ? buf : 30;
+  } catch {
+    return 30;
+  }
+}
+
+export async function syncSchedule() {
+  let cookie = loadInitialSvCookie();
+  const startDate = formatVnDate(new Date());
+  const weeks = Math.max(1, Number(process.env.SYNC_WEEKS ?? 4));
+
+  let firstHtml = cookie ? await fetchWeekHtml(startDate, cookie) : "";
+  let firstParsed = firstHtml ? parseWeeklyScheduleHtml(firstHtml) : { hasTable: false };
+
+  if (!firstParsed.hasTable) {
+    console.log("[sync-schedule] Cookie sv.iuh.edu.vn chưa có hoặc đã hết hạn, đang đăng nhập lại...");
+    cookie = (await loginSvWithPlaywright()).trim();
+    if (!cookie) {
+      throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
+    }
+    saveSvCookie(cookie);
+    firstHtml = await fetchWeekHtml(startDate, cookie);
+    firstParsed = parseWeeklyScheduleHtml(firstHtml);
+    if (!firstParsed.hasTable) {
+      throw new Error("Không tìm thấy bảng lịch tuần (table.fl-table) sau khi đăng nhập lại");
+    }
+  }
+
+  const allItems = [...firstParsed.items];
+  let cursorDate = firstParsed.nextWeek || addDaysVnDate(startDate, 7);
+
+  for (let w = 1; w < weeks && cursorDate; w++) {
+    const html = await fetchWeekHtml(cursorDate, cookie);
+    const parsed = parseWeeklyScheduleHtml(html);
+    if (!parsed.hasTable) {
+      throw new Error(`Mất phiên khi tải lịch tuần ${cursorDate}`);
+    }
+    allItems.push(...parsed.items);
+    cursorDate = parsed.nextWeek || addDaysVnDate(cursorDate, 7);
+  }
+
+  const seen = new Set();
+  const weekly_classes = [];
+  for (const item of allItems) {
+    const key = `${item.start_date}|${item.start}|${item.end}|${item.subject}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    weekly_classes.push(item);
+  }
+
+  const payload = {
+    updated_at: new Date().toISOString(),
+    source: "sv.iuh.edu.vn",
+    buffer_minutes: readBufferMinutes(),
+    weekly_classes,
+  };
+
+  const tmpPath = `${DYNAMIC_SCHEDULE_PATH}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  renameSync(tmpPath, DYNAMIC_SCHEDULE_PATH);
+
+  console.log(`[sync-schedule] Đã đồng bộ ${weekly_classes.length} buổi học/thi (${weeks} tuần) -> dynamic-schedule.json`);
+  return payload;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  syncSchedule().catch((err) => {
+    console.error("[sync-schedule]", err.message || "Lỗi không xác định");
+    process.exit(1);
+  });
+}
