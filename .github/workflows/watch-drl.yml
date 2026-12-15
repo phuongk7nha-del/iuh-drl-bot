@@ -36,7 +36,16 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install chromium --with-deps
 
-      - name: Sync student schedule
+      - name: Restore schedule & session cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dynamic-schedule.json
+            .session-cache/
+          key: drl-cache-${{ github.run_id }}
+          restore-keys: drl-cache-
+
+      - name: Sync student schedule (daily)
         continue-on-error: true
         env:
           IUH_USER: ${{ secrets.IUH_USER }}
@@ -45,6 +54,9 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TARGET_URL: ${{ secrets.TARGET_URL }}
           SCHEDULE_JSON: ${{ secrets.SCHEDULE_JSON }}
+          SYNC_INTERVAL_HOURS: "20"
+          SYNC_WEEKS: "4"
+          FORCE_SYNC_SCHEDULE: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: node ./sync-schedule.mjs
 
       - name: Run DRL watcher

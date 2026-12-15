@@ -272,44 +272,119 @@ function readBufferMinutes() {
   }
 }
 
+export function isLoginPageHtml(html) {
+  const lower = String(html || "").toLowerCase();
+  return lower.includes('id="form-login"') || lower.includes("sinh-vien-dang-nhap");
+}
+
+export function shouldSyncSchedule({
+  schedulePath = DYNAMIC_SCHEDULE_PATH,
+  maxAgeHours = 20,
+  force = false,
+  now = new Date(),
+} = {}) {
+  if (force) return { shouldSync: true, reason: "forced" };
+  if (!existsSync(schedulePath)) return { shouldSync: true, reason: "missing" };
+
+  try {
+    const parsed = JSON.parse(readFileSync(schedulePath, "utf8"));
+    const updatedMs = Date.parse(parsed?.updated_at);
+    if (!Array.isArray(parsed?.weekly_classes) || !Number.isFinite(updatedMs)) {
+      return { shouldSync: true, reason: "invalid" };
+    }
+    const ageHours = (now.getTime() - updatedMs) / 3600000;
+    if (ageHours < maxAgeHours) {
+      return { shouldSync: false, reason: "fresh", ageHours, existing: parsed };
+    }
+    return { shouldSync: true, reason: "stale", ageHours };
+  } catch {
+    return { shouldSync: true, reason: "invalid" };
+  }
+}
+
+export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
+  const items = [];
+  const visitedWeeks = [];
+  let cursorDate = startDate;
+
+  for (let w = 0; w < weeks && cursorDate; w++) {
+    visitedWeeks.push(cursorDate);
+    const html = await fetchWeek(cursorDate);
+    if (isLoginPageHtml(html)) {
+      return { sessionExpired: true, failedWeek: cursorDate, items, visitedWeeks };
+    }
+
+    const parsed = parseWeeklyScheduleHtml(html);
+    if (!parsed.hasTable) {
+      console.log(`[sync-schedule] Tuần ${cursorDate}: chưa có bảng lịch, tiếp tục tuần kế tiếp.`);
+      cursorDate = addDaysVnDate(cursorDate, 7);
+      continue;
+    }
+
+    console.log(
+      parsed.items.length > 0
+        ? `[sync-schedule] Tuần ${cursorDate}: tìm thấy ${parsed.items.length} buổi.`
+        : `[sync-schedule] Tuần ${cursorDate}: bảng lịch trống.`
+    );
+    items.push(...parsed.items);
+    cursorDate = parsed.nextWeek || addDaysVnDate(cursorDate, 7);
+  }
+
+  return { sessionExpired: false, items, visitedWeeks };
+}
+
 export async function syncSchedule() {
+  const maxAgeHours = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS ?? 20));
+  const force = process.env.FORCE_SYNC_SCHEDULE === "true";
+  const check = shouldSyncSchedule({ maxAgeHours, force });
+  if (!check.shouldSync) {
+    console.log(
+      `[sync-schedule] Bỏ qua đồng bộ (${check.ageHours.toFixed(1)}h < ${maxAgeHours}h): dùng dynamic-schedule.json hiện có.`
+    );
+    return check.existing;
+  }
+
   let cookie = loadInitialSvCookie();
-  const startDate = formatVnDate(new Date());
-  const weeks = Math.max(1, Number(process.env.SYNC_WEEKS ?? 4));
-
-  let firstHtml = cookie ? await fetchWeekHtml(startDate, cookie) : "";
-  let firstParsed = firstHtml ? parseWeeklyScheduleHtml(firstHtml) : { hasTable: false };
-
-  if (!firstParsed.hasTable) {
-    console.log("[sync-schedule] Cookie sv.iuh.edu.vn chưa có hoặc đã hết hạn, đang đăng nhập lại...");
+  let reloggedThisRun = false;
+  if (!cookie) {
+    console.log("[sync-schedule] Chưa có cookie sv.iuh.edu.vn, đang đăng nhập...");
     cookie = (await loginSvWithPlaywright()).trim();
     if (!cookie) {
       throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
     }
     saveSvCookie(cookie);
-    firstHtml = await fetchWeekHtml(startDate, cookie);
-    firstParsed = parseWeeklyScheduleHtml(firstHtml);
-    if (!firstParsed.hasTable) {
-      throw new Error("Không tìm thấy bảng lịch tuần (table.fl-table) sau khi đăng nhập lại");
-    }
+    reloggedThisRun = true;
   }
 
-  const allItems = [...firstParsed.items];
-  let cursorDate = firstParsed.nextWeek || addDaysVnDate(startDate, 7);
+  const startDate = formatVnDate(new Date());
+  const weeks = Math.max(1, Number(process.env.SYNC_WEEKS ?? 4));
+  let result = await collectScheduleWeeks({
+    startDate,
+    weeks,
+    fetchWeek: (d) => fetchWeekHtml(d, cookie),
+  });
 
-  for (let w = 1; w < weeks && cursorDate; w++) {
-    const html = await fetchWeekHtml(cursorDate, cookie);
-    const parsed = parseWeeklyScheduleHtml(html);
-    if (!parsed.hasTable) {
-      throw new Error(`Mất phiên khi tải lịch tuần ${cursorDate}`);
+  if (result.sessionExpired && !reloggedThisRun) {
+    console.log(`[sync-schedule] Phiên hết hạn tại tuần ${result.failedWeek}, đang đăng nhập lại...`);
+    cookie = (await loginSvWithPlaywright()).trim();
+    if (!cookie) {
+      throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
     }
-    allItems.push(...parsed.items);
-    cursorDate = parsed.nextWeek || addDaysVnDate(cursorDate, 7);
+    saveSvCookie(cookie);
+    result = await collectScheduleWeeks({
+      startDate,
+      weeks,
+      fetchWeek: (d) => fetchWeekHtml(d, cookie),
+    });
+  }
+
+  if (result.sessionExpired) {
+    throw new Error(`Phiên sv.iuh.edu.vn vẫn hết hạn tại tuần ${result.failedWeek} sau khi đăng nhập lại`);
   }
 
   const seen = new Set();
   const weekly_classes = [];
-  for (const item of allItems) {
+  for (const item of result.items) {
     const key = `${item.start_date}|${item.start}|${item.end}|${item.subject}`;
     if (seen.has(key)) continue;
     seen.add(key);

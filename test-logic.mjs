@@ -13,7 +13,7 @@ import {
   isDaytimeVn,
   isNotifyWindowVn,
 } from "./watcher.mjs";
-import { parseWeeklyScheduleHtml } from "./sync-schedule.mjs";
+import { parseWeeklyScheduleHtml, shouldSyncSchedule, collectScheduleWeeks, isLoginPageHtml } from "./sync-schedule.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schedule = JSON.parse(readFileSync(path.join(__dirname, "schedule.json"), "utf8"));
@@ -274,8 +274,65 @@ try {
     loadSchedule("", { dynamicPath: path.join(tmpDir, "missing.json"), staticPath }).weekly_classes[0].subject,
     "Static"
   );
+
+  // 11. shouldSyncSchedule TTL / force / corrupt checks
+  const missingSync = shouldSyncSchedule({ schedulePath: path.join(tmpDir, "none.json"), maxAgeHours: 20 });
+  assert.strictEqual(missingSync.shouldSync, true);
+  assert.strictEqual(missingSync.reason, "missing");
+
+  const now = new Date("2026-12-16T01:00:00Z");
+  const freshPath = path.join(tmpDir, "fresh.json");
+  writeFileSync(
+    freshPath,
+    JSON.stringify({ updated_at: "2026-12-15T10:00:00Z", weekly_classes: [] }) // 15h old
+  );
+  const freshCheck = shouldSyncSchedule({ schedulePath: freshPath, maxAgeHours: 20, now });
+  assert.strictEqual(freshCheck.shouldSync, false);
+  assert.strictEqual(freshCheck.reason, "fresh");
+  assert.strictEqual(shouldSyncSchedule({ schedulePath: freshPath, maxAgeHours: 20, force: true, now }).shouldSync, true);
+
+  const stalePath = path.join(tmpDir, "stale.json");
+  writeFileSync(
+    stalePath,
+    JSON.stringify({ updated_at: "2026-12-15T04:00:00Z", weekly_classes: [] }) // 21h old
+  );
+  const staleCheck = shouldSyncSchedule({ schedulePath: stalePath, maxAgeHours: 20, now });
+  assert.strictEqual(staleCheck.shouldSync, true);
+  assert.strictEqual(staleCheck.reason, "stale");
+
+  assert.strictEqual(shouldSyncSchedule({ schedulePath: dynamicPath, maxAgeHours: 20, now }).reason, "invalid");
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }
+
+// 12. collectScheduleWeeks: sequential traversal + tolerates missing table on a week + detects login page
+const week1Html = fixtureWeekHtml;
+const week3Html = fixtureWeekHtml
+  .replace(/14\/12\/2026/g, "28/12/2026")
+  .replace(/15\/12\/2026/g, "29/12/2026")
+  .replace(/16\/12\/2026/g, "30/12/2026");
+
+const seqRes = await collectScheduleWeeks({
+  startDate: "14/12/2026",
+  weeks: 3,
+  fetchWeek: async (d) => {
+    if (d === "14/12/2026") return week1Html;
+    if (d === "21/12/2026") return "<div>Chưa có lịch</div>";
+    if (d === "28/12/2026") return week3Html;
+    return "";
+  },
+});
+assert.strictEqual(seqRes.sessionExpired, false);
+assert.deepStrictEqual(seqRes.visitedWeeks, ["14/12/2026", "21/12/2026", "28/12/2026"]);
+assert.strictEqual(seqRes.items.length, 6);
+
+assert.strictEqual(isLoginPageHtml(mockLoginHtml), true);
+const expiredRes = await collectScheduleWeeks({
+  startDate: "14/12/2026",
+  weeks: 3,
+  fetchWeek: async () => mockLoginHtml,
+});
+assert.strictEqual(expiredRes.sessionExpired, true);
+assert.strictEqual(expiredRes.failedWeek, "14/12/2026");
 
 console.log("All checks passed!");
