@@ -1,4 +1,6 @@
 import 'package:flutter/foundation.dart';
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -12,6 +14,7 @@ class AppService {
 
   static const _prefUrl = 'supabase_url';
   static const _prefKey = 'supabase_anon_key';
+  static const _prefThemeMode = 'theme_mode';
 
   String activeUrl = '';
   String activeAnonKey = '';
@@ -170,6 +173,28 @@ class AppService {
       'f2_marks',
       marks.entries.map((e) => '${e.key}:${e.value}').toList(),
     );
+  }
+
+  Future<ThemeMode> loadThemeMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    switch (prefs.getString(_prefThemeMode)) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  Future<void> saveThemeMode(ThemeMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final val = mode == ThemeMode.light
+        ? 'light'
+        : mode == ThemeMode.dark
+            ? 'dark'
+            : 'system';
+    await prefs.setString(_prefThemeMode, val);
   }
 
   Future<void> openUrl(String url) async {

@@ -26,6 +26,7 @@ export function hashSnapshotContent(snapshot) {
     session_ok: Boolean(snapshot?.session_ok),
     events: Array.isArray(snapshot?.events) ? snapshot.events : [],
     weekly_classes: Array.isArray(snapshot?.weekly_classes) ? snapshot.weekly_classes : [],
+    schedules_by_week: Array.isArray(snapshot?.schedules_by_week) ? snapshot.schedules_by_week : [],
     buffer_minutes: Number(snapshot?.buffer_minutes ?? 30),
   };
   return createHash("sha256").update(JSON.stringify(content)).digest("hex");

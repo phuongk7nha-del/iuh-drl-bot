@@ -1,8 +1,62 @@
 import '../models/models.dart';
 
 BotSnapshot buildMockSnapshot() {
+  final now = DateTime.now();
+  final today = DateTime(now.year, now.month, now.day);
+  final thisMon = today.subtract(Duration(days: today.weekday - 1));
+  String fmtIso(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  String fmtShort(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}';
+
+  WeekSchedule makeWeek(int offset, List<ScheduleClass> items) {
+    final mon = thisMon.add(Duration(days: offset * 7));
+    final sun = mon.add(const Duration(days: 6));
+    return WeekSchedule(
+      weekStart: fmtIso(mon),
+      weekEnd: fmtIso(sun),
+      label: '${fmtShort(mon)} - ${fmtShort(sun)}',
+      hasTable: true,
+      classes: items,
+    );
+  }
+
+  final thisWeekClasses = [
+    ScheduleClass(
+      day: 2,
+      subject: 'Khí cụ điện (LT)',
+      room: 'X11.02',
+      lecturer: 'TS Bạch Thanh Quý',
+      start: '08:10',
+      end: '09:50',
+      startDate: fmtIso(thisMon),
+      endDate: fmtIso(thisMon),
+    ),
+    ScheduleClass(
+      day: 4,
+      subject: 'Máy điện (LT)',
+      room: 'X11.02',
+      lecturer: 'ThS Phạm Hoàng Đạt',
+      start: '12:30',
+      end: '15:00',
+      startDate: fmtIso(thisMon.add(const Duration(days: 2))),
+      endDate: fmtIso(thisMon.add(const Duration(days: 2))),
+      type: 'makeup',
+    ),
+    ScheduleClass(
+      day: 6,
+      subject: 'Ngôn ngữ C (LT)',
+      room: 'X11.02',
+      lecturer: 'TS Nguyễn Chí Cường',
+      start: '08:10',
+      end: '09:50',
+      startDate: fmtIso(thisMon.add(const Duration(days: 4))),
+      endDate: fmtIso(thisMon.add(const Duration(days: 4))),
+    ),
+  ];
+
   return BotSnapshot(
-    updatedAt: DateTime.now().subtract(const Duration(minutes: 6)),
+    updatedAt: now.subtract(const Duration(minutes: 6)),
     targetUrl: 'https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu',
     scheduleSource: 'dynamic_ok',
     scheduleWarning: null,
@@ -70,37 +124,23 @@ BotSnapshot buildMockSnapshot() {
         conflictInfo: ConflictInfo(isConflict: false, label: '✅ Trống lịch'),
       ),
     ],
-    weeklyClasses: const [
-      ScheduleClass(
-        day: 2,
-        subject: 'Khí cụ điện (LT)',
-        room: 'X11.02',
-        lecturer: 'TS Bạch Thanh Quý',
-        start: '08:10',
-        end: '09:50',
-        startDate: '2026-12-28',
-        endDate: '2027-03-08',
-      ),
-      ScheduleClass(
-        day: 3,
-        subject: 'Máy điện (LT)',
-        room: 'X11.02',
-        lecturer: 'ThS Phạm Hoàng Đạt',
-        start: '12:30',
-        end: '15:00',
-        startDate: '2026-12-29',
-        endDate: '2027-03-09',
-      ),
-      ScheduleClass(
-        day: 6,
-        subject: 'Ngôn ngữ C (LT)',
-        room: 'X11.02',
-        lecturer: 'TS Nguyễn Chí Cường',
-        start: '08:10',
-        end: '09:50',
-        startDate: '2027-01-08',
-        endDate: '2027-03-12',
-      ),
+    weeklyClasses: thisWeekClasses,
+    schedulesByWeek: [
+      makeWeek(-1, [thisWeekClasses.first]),
+      makeWeek(0, thisWeekClasses),
+      makeWeek(1, [
+        ScheduleClass(
+          day: 3,
+          subject: '[Lịch thi] Xử lý tín hiệu số',
+          room: 'H4.01',
+          lecturer: 'ThS Huỳnh Tuyết Vy',
+          start: '12:30',
+          end: '14:30',
+          startDate: fmtIso(thisMon.add(const Duration(days: 8))),
+          endDate: fmtIso(thisMon.add(const Duration(days: 8))),
+          type: 'exam',
+        ),
+      ]),
     ],
   );
 }

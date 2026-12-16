@@ -130,14 +130,15 @@ assert.ok(cronPayload.embeds[0].fields[0].value.includes("👥 45/50 (Còn 5 slo
 assert.ok(cronPayload.embeds[0].fields[0].value.includes("✅ Trống lịch"));
 assert.ok(cronPayload.embeds[0].fields[1].value.includes("⚠️ Trùng môn Ngôn ngữ C (LT)"));
 
-// 5. loadSchedule: env var priority, safe error, and local file fallback
-const fromEnv = loadSchedule(JSON.stringify({ buffer_minutes: 15, weekly_classes: [] }));
+// 5. loadSchedule: env var fallback, safe error, and local file fallback (when dynamicPath is missing)
+const missingDyn = path.join(__dirname, "__missing-dynamic__.json");
+const fromEnv = loadSchedule(JSON.stringify({ buffer_minutes: 15, weekly_classes: [] }), { dynamicPath: missingDyn });
 assert.strictEqual(fromEnv.buffer_minutes, 15);
 assert.throws(
-  () => loadSchedule("{bad-secret-json"),
+  () => loadSchedule("{bad-secret-json", { dynamicPath: missingDyn }),
   (err) => err.message === "SCHEDULE_JSON không phải JSON hợp lệ" && !err.message.includes("bad-secret")
 );
-assert.strictEqual(loadSchedule("").buffer_minutes, schedule.buffer_minutes);
+assert.strictEqual(loadSchedule("", { dynamicPath: missingDyn }).buffer_minutes, schedule.buffer_minutes);
 
 // 6. isDaytimeVn boundaries (07:00 - 21:30 GMT+7 = 00:00 - 14:30 UTC)
 assert.strictEqual(isDaytimeVn(new Date("2026-12-01T00:00:00Z")), true);  // 07:00 VN
@@ -263,7 +264,7 @@ assert.strictEqual(
   "exam"
 );
 
-// 10. loadSchedule priority: SCHEDULE_JSON > dynamic-schedule.json > fallback schedule.json
+// 10. loadSchedule priority: dynamic-schedule.json > fallback SCHEDULE_JSON > fallback schedule.json
 const tmpDir = mkdtempSync(path.join(os.tmpdir(), "iuh-drl-test-"));
 try {
   const staticPath = path.join(tmpDir, "schedule.json");
@@ -277,10 +278,18 @@ try {
       dynamicPath,
       staticPath,
     }).weekly_classes[0].subject,
-    "Env"
+    "Dynamic"
   );
 
   writeFileSync(dynamicPath, "{corrupt-json");
+  const envFallbackMeta = loadScheduleWithMeta(
+    JSON.stringify({ buffer_minutes: 10, weekly_classes: [{ subject: "Env" }] }),
+    { dynamicPath, staticPath }
+  );
+  assert.strictEqual(envFallbackMeta.scheduleSource, "fallback_env_json");
+  assert.strictEqual(envFallbackMeta.schedule.weekly_classes[0].subject, "Env");
+  assert.ok(envFallbackMeta.scheduleWarning);
+
   assert.strictEqual(loadSchedule("", { dynamicPath, staticPath }).weekly_classes[0].subject, "Static");
   assert.strictEqual(
     loadSchedule("", { dynamicPath: path.join(tmpDir, "missing.json"), staticPath }).weekly_classes[0].subject,
@@ -410,14 +419,32 @@ assert.deepStrictEqual(seqRes.visitedWeeks, ["14/12/2026", "21/12/2026", "28/12/
 assert.strictEqual(seqRes.items.length, 6);
 assert.strictEqual(seqRes.fetchedWeeks, 2);
 assert.strictEqual(seqRes.currentWeekOk, true);
+assert.strictEqual(seqRes.schedulesByWeek.length, 3);
+assert.strictEqual(seqRes.schedulesByWeek[0].week_start, "2026-12-14");
+assert.strictEqual(seqRes.schedulesByWeek[0].week_end, "2026-12-20");
+assert.strictEqual(seqRes.schedulesByWeek[0].label, "14/12 - 20/12");
+assert.strictEqual(seqRes.schedulesByWeek[0].has_table, true);
+assert.strictEqual(seqRes.schedulesByWeek[0].classes.length, 3);
+assert.strictEqual(seqRes.schedulesByWeek[1].has_table, false);
+assert.strictEqual(seqRes.schedulesByWeek[1].classes.length, 0);
 
 const missingWeek1Res = await collectScheduleWeeks({
   startDate: "14/12/2026",
   weeks: 2,
+  currentWeekIndex: 0,
   fetchWeek: async (d) => (d === "14/12/2026" ? "<div>Chưa có lịch</div>" : week3Html),
 });
 assert.strictEqual(missingWeek1Res.fetchedWeeks, 1);
 assert.strictEqual(missingWeek1Res.currentWeekOk, false);
+
+const offsetWeek1Res = await collectScheduleWeeks({
+  startDate: "07/12/2026",
+  weeks: 2,
+  currentWeekIndex: 1,
+  fetchWeek: async (d) => (d === "07/12/2026" ? "<div>Chưa có lịch</div>" : week1Html),
+});
+assert.strictEqual(offsetWeek1Res.fetchedWeeks, 1);
+assert.strictEqual(offsetWeek1Res.currentWeekOk, true);
 
 assert.strictEqual(isLoginPageHtml(mockLoginHtml), true);
 const expiredRes = await collectScheduleWeeks({

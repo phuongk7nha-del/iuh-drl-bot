@@ -73,6 +73,23 @@ function addDaysVnDate(ddmmyyyy, days) {
   return `${pad2(dt.getUTCDate())}/${pad2(dt.getUTCMonth() + 1)}/${dt.getUTCFullYear()}`;
 }
 
+function getWeekBoundsFromVnDate(ddmmyyyy) {
+  const parsed = parseVnDate(ddmmyyyy);
+  if (!parsed) return null;
+  const [y, mo, d] = parsed.iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  const mondayOffset = -(parsed.vnDay - 2);
+  const mon = new Date(dt.getTime() + mondayOffset * 86400000);
+  const sun = new Date(mon.getTime() + 6 * 86400000);
+  const fmtIso = (x) => `${x.getUTCFullYear()}-${pad2(x.getUTCMonth() + 1)}-${pad2(x.getUTCDate())}`;
+  const fmtShort = (x) => `${pad2(x.getUTCDate())}/${pad2(x.getUTCMonth() + 1)}`;
+  return {
+    week_start: fmtIso(mon),
+    week_end: fmtIso(sun),
+    label: `${fmtShort(mon)} - ${fmtShort(sun)}`,
+  };
+}
+
 function detectSession(firstTd) {
   const lang = (firstTd.attr("lang") || "").toLowerCase();
   const txt = firstTd.text().trim().toLowerCase();
@@ -320,15 +337,22 @@ export function shouldSyncSchedule({
   }
 }
 
-export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
+export async function collectScheduleWeeks({
+  startDate,
+  weeks,
+  fetchWeek,
+  currentWeekIndex = 0,
+}) {
   const items = [];
   const visitedWeeks = [];
+  const schedulesByWeek = [];
   let cursorDate = startDate;
   let fetchedWeeks = 0;
   let currentWeekOk = false;
 
   for (let w = 0; w < weeks && cursorDate; w++) {
     visitedWeeks.push(cursorDate);
+    const bounds = getWeekBoundsFromVnDate(cursorDate);
     const html = await fetchWeek(cursorDate);
     if (isLoginPageHtml(html)) {
       return {
@@ -336,6 +360,7 @@ export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
         failedWeek: cursorDate,
         items,
         visitedWeeks,
+        schedulesByWeek,
         fetchedWeeks,
         currentWeekOk,
       };
@@ -344,12 +369,22 @@ export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
     const parsed = parseWeeklyScheduleHtml(html);
     if (!parsed.hasTable) {
       console.log(`[sync-schedule] Tuần ${cursorDate}: chưa có bảng lịch, tiếp tục tuần kế tiếp.`);
+      if (bounds) {
+        schedulesByWeek.push({ ...bounds, has_table: false, classes: [] });
+      }
       cursorDate = addDaysVnDate(cursorDate, 7);
       continue;
     }
 
     fetchedWeeks += 1;
-    if (w === 0) currentWeekOk = true;
+    if (w === currentWeekIndex) currentWeekOk = true;
+
+    const sortedClasses = [...parsed.items].sort(
+      (a, b) => a.day - b.day || String(a.start).localeCompare(String(b.start))
+    );
+    if (bounds) {
+      schedulesByWeek.push({ ...bounds, has_table: true, classes: sortedClasses });
+    }
 
     console.log(
       parsed.items.length > 0
@@ -360,7 +395,14 @@ export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
     cursorDate = parsed.nextWeek || addDaysVnDate(cursorDate, 7);
   }
 
-  return { sessionExpired: false, items, visitedWeeks, fetchedWeeks, currentWeekOk };
+  return {
+    sessionExpired: false,
+    items,
+    visitedWeeks,
+    schedulesByWeek,
+    fetchedWeeks,
+    currentWeekOk,
+  };
 }
 
 export async function syncSchedule() {
@@ -391,11 +433,15 @@ export async function syncSchedule() {
     reloggedThisRun = true;
   }
 
-  const startDate = formatVnDate(new Date());
+  const todayVn = formatVnDate(new Date());
+  const startOffsetDays = Number(process.env.SYNC_START_OFFSET_DAYS ?? -7);
+  const startDate = startOffsetDays !== 0 ? addDaysVnDate(todayVn, startOffsetDays) || todayVn : todayVn;
+  const currentWeekIndex = startOffsetDays === -7 ? 1 : 0;
   const weeks = Math.max(1, Number(process.env.SYNC_WEEKS ?? 4));
   let result = await collectScheduleWeeks({
     startDate,
     weeks,
+    currentWeekIndex,
     fetchWeek: (d) => fetchWeekHtml(d, cookie),
   });
 
@@ -413,6 +459,7 @@ export async function syncSchedule() {
     result = await collectScheduleWeeks({
       startDate,
       weeks,
+      currentWeekIndex,
       fetchWeek: (d) => fetchWeekHtml(d, cookie),
     });
   }
@@ -447,6 +494,7 @@ export async function syncSchedule() {
     current_week_ok: result.currentWeekOk,
     buffer_minutes: readBufferMinutes(),
     weekly_classes,
+    schedules_by_week: result.schedulesByWeek,
   };
 
   const tmpPath = `${DYNAMIC_SCHEDULE_PATH}.tmp`;

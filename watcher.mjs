@@ -108,17 +108,6 @@ export function loadScheduleWithMeta(
     now = new Date(),
   } = {}
 ) {
-  if (envSchedule && envSchedule.trim()) {
-    try {
-      return {
-        schedule: JSON.parse(envSchedule),
-        scheduleSource: "env_json",
-        scheduleWarning: null,
-      };
-    } catch {
-      throw new Error("SCHEDULE_JSON không phải JSON hợp lệ");
-    }
-  }
   if (dynamicPath && existsSync(dynamicPath)) {
     try {
       const dynamic = JSON.parse(readFileSync(dynamicPath, "utf8"));
@@ -152,9 +141,20 @@ export function loadScheduleWithMeta(
           scheduleWarning: null,
         };
       }
-      console.warn("[watcher] dynamic-schedule.json không hợp lệ hoặc rỗng bất thường, fallback sang schedule.json");
+      console.warn("[watcher] dynamic-schedule.json không hợp lệ hoặc rỗng bất thường, fallback sang lịch dự phòng");
     } catch {
-      console.warn("[watcher] dynamic-schedule.json lỗi JSON, fallback sang schedule.json");
+      console.warn("[watcher] dynamic-schedule.json lỗi JSON, fallback sang lịch dự phòng");
+    }
+  }
+  if (envSchedule && envSchedule.trim()) {
+    try {
+      return {
+        schedule: JSON.parse(envSchedule),
+        scheduleSource: "fallback_env_json",
+        scheduleWarning: "Đang dùng lịch dự phòng từ SCHEDULE_JSON (chưa đồng bộ được lịch động từ sv.iuh.edu.vn).",
+      };
+    } catch {
+      throw new Error("SCHEDULE_JSON không phải JSON hợp lệ");
     }
   }
   return {
@@ -383,6 +383,7 @@ async function syncSnapshotSafe({
       session_ok: Boolean(sessionOk),
       events: Array.isArray(events) ? events : [],
       weekly_classes: Array.isArray(schedule?.weekly_classes) ? schedule.weekly_classes : [],
+      schedules_by_week: Array.isArray(schedule?.schedules_by_week) ? schedule.schedules_by_week : [],
       buffer_minutes: Number(schedule?.buffer_minutes ?? 30),
     };
     const nextHash = hashSnapshotContent(snapshot);
@@ -559,6 +560,7 @@ async function pollOnce({
 
   const isScheduleDegraded =
     scheduleSource === "fallback_static" ||
+    scheduleSource === "fallback_env_json" ||
     scheduleSource === "dynamic_stale" ||
     scheduleSource === "dynamic_partial";
   if (isScheduleDegraded) {

@@ -40,6 +40,19 @@ class _IuhDrlAppState extends State<IuhDrlApp> {
   ThemeMode _themeMode = ThemeMode.system;
 
   @override
+  void initState() {
+    super.initState();
+    _service.loadThemeMode().then((m) {
+      if (mounted) setState(() => _themeMode = m);
+    });
+  }
+
+  void _setThemeMode(ThemeMode mode) {
+    setState(() => _themeMode = mode);
+    _service.saveThemeMode(mode);
+  }
+
+  @override
   Widget build(BuildContext context) {
     const seed = Color(0xFF2563EB);
     return MaterialApp(
@@ -51,7 +64,7 @@ class _IuhDrlAppState extends State<IuhDrlApp> {
       home: HomeShell(
         service: _service,
         themeMode: _themeMode,
-        onThemeChange: (m) => setState(() => _themeMode = m),
+        onThemeChange: _setThemeMode,
       ),
     );
   }
@@ -232,7 +245,29 @@ class _HomeShellState extends State<HomeShell> {
             },
           )
         : Scaffold(
-            appBar: AppBar(title: const Text('IUH ĐRL')),
+            appBar: AppBar(
+              title: const Text('IUH ĐRL'),
+              actions: [
+                IconButton(
+                  tooltip: 'Đổi giao diện (Hệ thống / Sáng / Tối)',
+                  onPressed: () {
+                    final next = widget.themeMode == ThemeMode.system
+                        ? ThemeMode.light
+                        : widget.themeMode == ThemeMode.light
+                            ? ThemeMode.dark
+                            : ThemeMode.system;
+                    widget.onThemeChange(next);
+                  },
+                  icon: Icon(
+                    widget.themeMode == ThemeMode.light
+                        ? Icons.light_mode
+                        : widget.themeMode == ThemeMode.dark
+                            ? Icons.dark_mode
+                            : Icons.brightness_auto,
+                  ),
+                ),
+              ],
+            ),
             body: IndexedStack(
               index: _tab,
               children: [
@@ -245,11 +280,13 @@ class _HomeShellState extends State<HomeShell> {
                   onOpenDetail: _openDetailSheet,
                   onQuickRegister: (_) => widget.service.openUrl(_snapshot.targetUrl),
                 ),
-                ScheduleTab(snapshot: _snapshot),
+                ScheduleTab(snapshot: _snapshot, onRefresh: _refreshAll),
                 AccountTab(
                   snapshot: _snapshot,
                   userConfig: _userConfig,
                   savingConfig: _savingConfig,
+                  themeMode: widget.themeMode,
+                  onThemeChange: widget.onThemeChange,
                   onUpdateConfig: _updateConfig,
                   onSignOut: () async {
                     await widget.service.signOutAndCleanToken(_fcmToken);

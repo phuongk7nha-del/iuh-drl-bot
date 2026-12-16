@@ -6,6 +6,8 @@ class AccountTab extends StatelessWidget {
   final BotSnapshot snapshot;
   final UserConfig userConfig;
   final bool savingConfig;
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode> onThemeChange;
   final ValueChanged<UserConfig> onUpdateConfig;
   final VoidCallback onSignOut;
   final VoidCallback onResetServer;
@@ -15,6 +17,8 @@ class AccountTab extends StatelessWidget {
     required this.snapshot,
     required this.userConfig,
     required this.savingConfig,
+    required this.themeMode,
+    required this.onThemeChange,
     required this.onUpdateConfig,
     required this.onSignOut,
     required this.onResetServer,
@@ -130,6 +134,36 @@ class AccountTab extends StatelessWidget {
                       icon: const Icon(Icons.add_circle_outline),
                     ),
                   ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: cs.outlineVariant),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Giao diện', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<ThemeMode>(
+                    segments: const [
+                      ButtonSegment(value: ThemeMode.system, label: Text('Hệ thống'), icon: Icon(Icons.brightness_auto, size: 16)),
+                      ButtonSegment(value: ThemeMode.light, label: Text('Sáng'), icon: Icon(Icons.light_mode, size: 16)),
+                      ButtonSegment(value: ThemeMode.dark, label: Text('Tối'), icon: Icon(Icons.dark_mode, size: 16)),
+                    ],
+                    selected: {themeMode},
+                    onSelectionChanged: (sel) => onThemeChange(sel.first),
+                  ),
                 ),
               ],
             ),

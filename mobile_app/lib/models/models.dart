@@ -124,6 +124,33 @@ class ScheduleClass {
       );
 }
 
+class WeekSchedule {
+  final String weekStart;
+  final String weekEnd;
+  final String label;
+  final bool hasTable;
+  final List<ScheduleClass> classes;
+
+  const WeekSchedule({
+    required this.weekStart,
+    required this.weekEnd,
+    required this.label,
+    required this.hasTable,
+    required this.classes,
+  });
+
+  factory WeekSchedule.fromJson(Map<String, dynamic> json) => WeekSchedule(
+        weekStart: (json['week_start'] ?? '').toString(),
+        weekEnd: (json['week_end'] ?? '').toString(),
+        label: (json['label'] ?? '').toString(),
+        hasTable: json['has_table'] == true,
+        classes: ((json['classes'] as List<dynamic>?) ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(ScheduleClass.fromJson)
+            .toList(),
+      );
+}
+
 class BotSnapshot {
   final DateTime? updatedAt;
   final String targetUrl;
@@ -132,6 +159,7 @@ class BotSnapshot {
   final bool sessionOk;
   final List<DrlEvent> events;
   final List<ScheduleClass> weeklyClasses;
+  final List<WeekSchedule> schedulesByWeek;
   final int bufferMinutes;
 
   const BotSnapshot({
@@ -142,12 +170,14 @@ class BotSnapshot {
     required this.sessionOk,
     required this.events,
     required this.weeklyClasses,
+    this.schedulesByWeek = const [],
     required this.bufferMinutes,
   });
 
   factory BotSnapshot.fromJson(Map<String, dynamic> json) {
     final rawEvents = (json['events'] as List<dynamic>? ?? []);
     final rawClasses = (json['weekly_classes'] as List<dynamic>? ?? []);
+    final rawWeeks = (json['schedules_by_week'] as List<dynamic>? ?? []);
     return BotSnapshot(
       updatedAt: DateTime.tryParse((json['updated_at'] ?? '').toString()),
       targetUrl: (json['target_url'] ?? 'https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu').toString(),
@@ -156,6 +186,7 @@ class BotSnapshot {
       sessionOk: json['session_ok'] == true,
       events: rawEvents.whereType<Map<String, dynamic>>().map(DrlEvent.fromJson).toList(),
       weeklyClasses: rawClasses.whereType<Map<String, dynamic>>().map(ScheduleClass.fromJson).toList(),
+      schedulesByWeek: rawWeeks.whereType<Map<String, dynamic>>().map(WeekSchedule.fromJson).toList(),
       bufferMinutes: (json['buffer_minutes'] as num?)?.toInt() ?? 30,
     );
   }
