@@ -2,5 +2,9 @@
   "notifiedIds": [
     "4349"
   ],
-  "sessionExpiredAlerted": false
+  "autoRegisteredIds": [],
+  "sessionExpiredAlerted": true,
+  "lastSessionAlertAt": "2026-12-16T23:57:42.624Z",
+  "lastSyncAlertAt": null,
+  "lastSupabaseAlertAt": null
 }
