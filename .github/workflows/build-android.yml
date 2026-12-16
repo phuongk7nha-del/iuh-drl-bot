@@ -33,6 +33,18 @@ jobs:
         run: |
           if [ ! -f android/build.gradle ] && [ ! -f android/build.gradle.kts ]; then
             flutter create . --platforms=android --org vn.edu.iuh --project-name iuh_drl_mobile
+            for f in android/app/build.gradle.kts android/app/build.gradle; do
+              if [ -f "$f" ]; then
+                sed -i 's/vn\.edu\.iuh\.iuh_drl_mobile/vn.edu.iuh.drlbot/g' "$f"
+              fi
+            done
+            if [ -f android/app/src/main/kotlin/vn/edu/iuh/iuh_drl_mobile/MainActivity.kt ]; then
+              mkdir -p android/app/src/main/kotlin/vn/edu/iuh/drlbot
+              sed 's/vn\.edu\.iuh\.iuh_drl_mobile/vn.edu.iuh.drlbot/g' \
+                android/app/src/main/kotlin/vn/edu/iuh/iuh_drl_mobile/MainActivity.kt \
+                > android/app/src/main/kotlin/vn/edu/iuh/drlbot/MainActivity.kt
+              rm -rf android/app/src/main/kotlin/vn/edu/iuh/iuh_drl_mobile
+            fi
           fi
 
       - name: Inject google-services.json
