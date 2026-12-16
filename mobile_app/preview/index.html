@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IUH ĐRL — UI Preview</title>
+  <style>
+    :root {
+      --primary: #2563eb;
+      --primary-soft: #dbeafe;
+      --bg: #f3f4f6;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --text: #111827;
+      --muted: #6b7280;
+      --border: #e5e7eb;
+      --green-bg: #dcfce7;
+      --green-fg: #15803d;
+      --red-bg: #fee2e2;
+      --red-fg: #b91c1c;
+      --grey-bg: #e5e7eb;
+      --grey-fg: #4b5563;
+      --warn-bg: #fef3c7;
+      --warn-border: #f59e0b;
+    }
+    body.dark {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-alt: #1e293b;
+      --text: #f9fafb;
+      --muted: #9ca3af;
+      --border: #334155;
+      --primary-soft: #1e3a8a;
+      --green-bg: #14532d;
+      --green-fg: #86efac;
+      --red-bg: #7f1d1d;
+      --red-fg: #fca5a5;
+      --grey-bg: #374151;
+      --grey-fg: #d1d5db;
+      --warn-bg: #451a03;
+      --warn-border: #d97706;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; min-height: 100vh; align-items: center; }
+    .preview-bar {
+      width: 100%; background: var(--surface-alt); border-bottom: 1px solid var(--border);
+      padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center;
+      position: sticky; top: 0; z-index: 20;
+    }
+    .preview-bar strong { font-size: 12px; margin-right: 4px; }
+    .pbtn {
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      padding: 5px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+    }
+    .pbtn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .phone {
+      width: 100%; max-width: 412px; flex: 1; display: flex; flex-direction: column;
+      background: var(--surface); border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+      position: relative; overflow: hidden;
+    }
+    .appbar {
+      padding: 14px 16px; border-bottom: 1px solid var(--border); font-size: 18px; font-weight: 700;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .content { flex: 1; overflow-y: auto; padding: 12px; padding-bottom: 76px; }
+    .nav {
+      position: absolute; bottom: 0; left: 0; right: 0; height: 64px; background: var(--surface-alt);
+      border-top: 1px solid var(--border); display: flex;
+    }
+    .nav button {
+      flex: 1; border: none; background: none; color: var(--muted); font-size: 11px; font-weight: 600;
+      cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    }
+    .nav button.active { color: var(--primary); }
+    .chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 8px; }
+    .chip {
+      white-space: nowrap; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer;
+    }
+    .chip.active { background: var(--primary-soft); color: var(--primary); border-color: var(--primary); font-weight: 600; }
+    .card {
+      border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px;
+      background: var(--surface);
+    }
+    .event-row { display: flex; gap: 10px; align-items: center; }
+    .event-body { flex: 1; min-width: 0; cursor: pointer; }
+    .line1 { display: flex; align-items: center; gap: 6px; }
+    .title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+    .pts { background: var(--primary-soft); color: var(--primary); font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 6px; }
+    .line2 { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 4px 0 6px; }
+    .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 6px; margin-right: 4px; }
+    .b-green { background: var(--green-bg); color: var(--green-fg); }
+    .b-red { background: var(--red-bg); color: var(--red-fg); }
+    .b-grey { background: var(--grey-bg); color: var(--grey-fg); }
+    .b-mark { background: var(--primary-soft); color: var(--primary); }
+    .reg-btn {
+      background: var(--primary-soft); color: var(--primary); border: none; border-radius: 10px;
+      padding: 8px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .reg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .banner {
+      background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 10px;
+      padding: 10px; font-size: 12px; margin-bottom: 10px;
+    }
+    .login-box { margin: 40px 8px; padding: 20px; border: 1px solid var(--border); border-radius: 16px; }
+    .input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); margin-bottom: 10px; }
+    .primary-btn { width: 100%; padding: 11px; border: none; border-radius: 10px; background: var(--primary); color: #fff; font-weight: 600; cursor: pointer; }
+    .outline-btn { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: transparent; color: var(--text); font-weight: 600; cursor: pointer; margin-top: 8px; }
+    .sheet-backdrop {
+      position: absolute; inset: 0; background: rgba(0,0,0,0.45); display: none; align-items: flex-end; z-index: 30;
+    }
+    .sheet-backdrop.open { display: flex; }
+    .sheet {
+      width: 100%; background: var(--surface); border-radius: 18px 18px 0 0; padding: 16px;
+      border-top: 1px solid var(--border);
+    }
+    .row-between { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; font-size: 13px; }
+    .toast {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #111827; color: #fff;
+      padding: 8px 14px; border-radius: 999px; font-size: 12px; display: none; z-index: 50;
+    }
+  </style>
+</head>
+<body>
+  <div class="preview-bar">
+    <strong>UI Preview Switcher:</strong>
+    <button class="pbtn" data-screen="login" onclick="setScreen('login')">Login</button>
+    <button class="pbtn active" data-screen="tab0" onclick="setScreen('tab0')">1. Sự kiện ĐRL</button>
+    <button class="pbtn" data-screen="tab1" onclick="setScreen('tab1')">2. Lịch tuần</button>
+    <button class="pbtn" data-screen="tab2" onclick="setScreen('tab2')">3. Bot & Auto-ĐK</button>
+    <button class="pbtn" onclick="openSheet(events[0].id)">Mở Bottom Sheet</button>
+    <button class="pbtn" onclick="toggleTheme()" id="themeBtn">Theme: Light</button>
+    <button class="pbtn" onclick="toggleStale()">F5 Stale Banner</button>
+  </div>
+
+  <div class="phone">
+    <div class="appbar">
+      <span>IUH ĐRL</span>
+      <span style="font-size:12px;color:var(--muted)" id="appbarMeta">Preview Mock</span>
+    </div>
+    <div class="content" id="mainContent"></div>
+    <div class="nav" id="bottomNav">
+      <button class="active" onclick="setScreen('tab0')">📋<span>Sự kiện ĐRL</span></button>
+      <button onclick="setScreen('tab1')">📅<span>Lịch học tuần</span></button>
+      <button onclick="setScreen('tab2')">⚙️<span>Bot & Tài khoản</span></button>
+    </div>
+
+    <div class="sheet-backdrop" id="sheetBackdrop" onclick="if(event.target===this) closeSheet()">
+      <div class="sheet" id="sheetContent"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const TARGET_URL = "https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu";
+    const events = [
+      { id: "4351", title: "Hội thảo Kỹ năng Ứng dụng AI trong Học tập & Nghiên cứu", points: "3", isAvailable: true, remaining: 88, total: 200, timeText: "14:00 - 16:30 ngày 18/12/2026", location: "Hội trường E4", isConflict: false, label: "✅ Trống lịch" },
+      { id: "4350", title: "Ngày hội Hiến máu Nhân đạo IUH Đợt 2", points: "5", isAvailable: true, remaining: 15, total: 200, timeText: "07:30 - 11:00 ngày 20/12/2026", location: "Sảnh nhà A", isConflict: false, label: "✅ Trống lịch" },
+      { id: "4349", title: "Tọa đàm Khởi nghiệp Đổi mới Sáng tạo 2026", points: "2", isAvailable: true, remaining: 56, total: 150, timeText: "08:00 - 10:30 ngày 18/12/2026", location: "Hội trường V3", isConflict: true, label: "⚠️ Trùng môn Ngôn ngữ C (LT)" },
+      { id: "4343", title: "Tuyên truyền Phòng chống Tệ nạn Ma túy học đường", points: "2", isAvailable: false, remaining: 0, total: 250, timeText: "08:00 - 11:30 ngày 04/12/2026", location: "Hội trường E4", isConflict: false, label: "Đã đủ số lượng" },
+    ];
+    const classes = [
+      { day: "Thứ 2", subject: "Khí cụ điện (LT)", time: "08:10 - 09:50", room: "X11.02", lecturer: "TS Bạch Thanh Quý" },
+      { day: "Thứ 3", subject: "Máy điện (LT)", time: "12:30 - 15:00", room: "X11.02", lecturer: "ThS Phạm Hoàng Đạt" },
+      { day: "Thứ 6", subject: "Ngôn ngữ C (LT)", time: "08:10 - 09:50", room: "X11.02", lecturer: "TS Nguyễn Chí Cường" },
+    ];
+    let state = { screen: "tab0", filter: "all", marks: { "4350": "interested" }, stale: false, autoEnabled: false, autoDays: [6, 8], buffer: 30 };
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg; el.style.display = "block";
+      setTimeout(() => el.style.display = "none", 2000);
+    }
+    function toggleTheme() {
+      const dark = document.body.classList.toggle("dark");
+      document.getElementById("themeBtn").textContent = dark ? "Theme: Dark" : "Theme: Light";
+    }
+    function toggleStale() { state.stale = !state.stale; render(); }
+    function setScreen(s) { state.screen = s; render(); }
+
+    function render() {
+      document.querySelectorAll(".preview-bar .pbtn[data-screen]").forEach(b => b.classList.toggle("active", b.dataset.screen === state.screen));
+      document.getElementById("bottomNav").style.display = state.screen === "login" ? "none" : "flex";
+      const navBtns = document.querySelectorAll("#bottomNav button");
+      navBtns.forEach((b, i) => b.classList.toggle("active", state.screen === `tab${i}`));
+
+      const root = document.getElementById("mainContent");
+      if (state.screen === "login") {
+        root.innerHTML = `
+          <div class="login-box">
+            <h2 style="text-align:center;margin:0 0 6px">🎓 IUH ĐRL</h2>
+            <p style="text-align:center;font-size:12px;color:var(--muted);margin:0 0 16px">Đăng nhập tài khoản Supabase cá nhân</p>
+            <input class="input" type="email" value="student@iuh.edu.vn" placeholder="Email Supabase" />
+            <input class="input" type="password" value="••••••••" placeholder="Mật khẩu" />
+            <button class="primary-btn" onclick="setScreen('tab0');toast('Đăng nhập thành công')">Đăng nhập</button>
+          </div>`;
+        return;
+      }
+
+      if (state.screen === "tab0") {
+        const list = events.filter(ev => {
+          if (state.filter === "openFree") return ev.isAvailable && !ev.isConflict;
+          if (state.filter === "openAll") return ev.isAvailable;
+          if (state.filter === "closed") return !ev.isAvailable;
+          return true;
+        });
+        root.innerHTML = `
+          <div style="font-size:12px;color:${state.stale ? "#d97706" : "var(--green-fg)"};margin-bottom:8px">
+            ${state.stale ? "⚠️ Cập nhật 55 phút trước (Trễ dữ liệu ban ngày)" : "🟢 Cập nhật 6 phút trước"}
+          </div>
+          ${state.stale ? `<div class="banner">⚠️ Dữ liệu quét đã trễ hơn 50 phút vào ban ngày. Kéo xuống để làm mới hoặc kiểm tra GitHub Actions.</div>` : ""}
+          <div class="chips">
+            <button class="chip ${state.filter==='all'?'active':''}" onclick="state.filter='all';render()">Tất cả</button>
+            <button class="chip ${state.filter==='openFree'?'active':''}" onclick="state.filter='openFree';render()">Đang mở & Trống lịch</button>
+            <button class="chip ${state.filter==='openAll'?'active':''}" onclick="state.filter='openAll';render()">Đang mở (gồm trùng)</button>
+            <button class="chip ${state.filter==='closed'?'active':''}" onclick="state.filter='closed';render()">Đã đóng</button>
+          </div>
+          ${list.map(ev => {
+            const bCls = !ev.isAvailable ? "b-grey" : ev.isConflict ? "b-red" : "b-green";
+            const mark = state.marks[ev.id];
+            return `
+              <div class="card">
+                <div class="event-row">
+                  <div class="event-body" onclick="openSheet('${ev.id}')">
+                    <div class="line1"><span class="title">${ev.title}</span><span class="pts">+${ev.points}đ</span></div>
+                    <div class="line2">${ev.timeText} • ${ev.location} • Còn ${ev.remaining}/${ev.total}</div>
+                    <div>
+                      <span class="badge ${bCls}">${ev.label}</span>
+                      ${mark ? `<span class="badge b-mark">${mark==='registered'?'✔ Đã tự ĐK':'★ Quan tâm'}</span>` : ""}
+                    </div>
+                  </div>
+                  <button class="reg-btn" ${ev.isAvailable ? "" : "disabled"} onclick="toast('Mở trang đăng ký IUH cho #${ev.id}')">
+                    ${ev.isAvailable ? "Đăng ký" : "Đóng"}
+                  </button>
+                </div>
+              </div>`;
+          }).join("")}
+        `;
+        return;
+      }
+
+      if (state.screen === "tab1") {
+        root.innerHTML = `
+          <div class="banner">⚠️ Preview chế độ cảnh báo: Đang hiển thị lịch học động (khoảng đệm ±${state.buffer} phút).</div>
+          ${classes.map(c => `
+            <div style="font-size:13px;font-weight:700;color:var(--primary);margin:8px 0 4px">${c.day}</div>
+            <div class="card">
+              <div style="font-weight:600;font-size:14px">${c.subject}</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:3px">${c.time} • Phòng ${c.room} • ${c.lecturer}</div>
+            </div>
+          `).join("")}
+        `;
+        return;
+      }
+
+      const dayChips = [[2,"T2"],[3,"T3"],[4,"T4"],[5,"T5"],[6,"T6"],[7,"T7"],[8,"CN"]];
+      root.innerHTML = `
+        <div class="card">
+          <strong style="font-size:15px">Sức khỏe Bot</strong>
+          <div class="row-between"><span>Phiên cổng Đoàn IUH</span><strong>🟢 Đang hoạt động</strong></div>
+          <div class="row-between"><span>Nguồn lịch học</span><strong>dynamic_ok</strong></div>
+          <div class="row-between"><span>Sự kiện theo dõi</span><strong>${events.length}</strong></div>
+        </div>
+        <div class="card">
+          <strong style="font-size:15px">Cấu hình tự động đăng ký (2 chiều)</strong>
+          <p style="font-size:12px;color:var(--muted);margin:4px 0 10px">Chỉ tự động đăng ký khi sự kiện đang mở, nằm ngoài lịch học và rơi vào thứ bạn chọn.</p>
+          <div class="row-between">
+            <span>Bật tự động đăng ký</span>
+            <input type="checkbox" ${state.autoEnabled?"checked":""} onchange="state.autoEnabled=this.checked;render();toast('Đã lưu user_config')" style="width:18px;height:18px" />
+          </div>
+          <div style="font-size:13px;font-weight:500;margin:10px 0 6px">Chọn thứ cho phép tự động đăng ký:</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            ${dayChips.map(([d,lbl]) => {
+              const active = state.autoDays.includes(d);
+              return `<button class="chip ${active?'active':''}" onclick="toggleDay(${d})">${lbl}</button>`;
+            }).join("")}
+          </div>
+          <div class="row-between" style="margin-top:12px">
+            <span>Khoảng đệm trùng lịch (phút)</span>
+            <div>
+              <button class="pbtn" onclick="state.buffer=Math.max(0,state.buffer-5);render()">-</button>
+              <strong style="margin:0 8px">${state.buffer}</strong>
+              <button class="pbtn" onclick="state.buffer+=5;render()">+</button>
+            </div>
+          </div>
+        </div>
+        <button class="outline-btn" onclick="setScreen('login');toast('Đã đăng xuất')">Đăng xuất tài khoản</button>
+      `;
+    }
+
+    function toggleDay(d) {
+      if (state.autoDays.includes(d)) state.autoDays = state.autoDays.filter(x => x !== d);
+      else state.autoDays = [...state.autoDays, d].sort();
+      render(); toast("Đã cập nhật ngày auto-register");
+    }
+
+    function openSheet(id) {
+      const ev = events.find(x => x.id === id);
+      if (!ev) return;
+      const mark = state.marks[ev.id];
+      document.getElementById("sheetContent").innerHTML = `
+        <div style="width:36px;height:4px;background:var(--border);border-radius:4px;margin:0 auto 12px"></div>
+        <strong style="font-size:15px">${ev.title}</strong>
+        <div style="font-size:13px;margin:8px 0;line-height:1.6">
+          🕒 ${ev.timeText}<br>📍 ${ev.location}<br>⭐ ${ev.points} điểm • ${ev.label}
+        </div>
+        <button class="primary-btn" onclick="toast('Mở trình duyệt tới IUH')">Mở trang đăng ký IUH</button>
+        <button class="outline-btn" onclick="toast('Mở Google Calendar (F3)')">Thêm vào Lịch điện thoại (F3)</button>
+        <div style="display:flex;gap:8px">
+          <button class="outline-btn" onclick="toggleMark('${ev.id}','interested')">${mark==='interested'?'Bỏ Quan tâm':'★ Quan tâm'}</button>
+          <button class="outline-btn" onclick="toggleMark('${ev.id}','registered')">${mark==='registered'?'Bỏ Đã ĐK':'✔ Đã tự ĐK'}</button>
+        </div>
+      `;
+      document.getElementById("sheetBackdrop").classList.add("open");
+    }
+    function closeSheet() { document.getElementById("sheetBackdrop").classList.remove("open"); }
+    function toggleMark(id, val) {
+      if (state.marks[id] === val) delete state.marks[id]; else state.marks[id] = val;
+      closeSheet(); render(); toast("Đã lưu đánh dấu cá nhân (F2)");
+    }
+
+    render();
+  </script>
+</body>
+</html>

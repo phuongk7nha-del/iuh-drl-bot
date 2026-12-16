@@ -4,6 +4,20 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import * as cheerio from "cheerio";
 import { reloginWithPlaywright } from "./auth-relogin.mjs";
+import {
+  isSupabaseConfigured,
+  hashSnapshotContent,
+  shouldUpsertSnapshot,
+  upsertBotState,
+  fetchDeviceTokens,
+  deleteDeviceTokens,
+  fetchUserConfig,
+} from "./supabase-sync.mjs";
+import {
+  parseServiceAccount,
+  sendFcmToTokens,
+  buildFcmEventPushPayload,
+} from "./fcm.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TARGET_URL = "https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu";
@@ -12,8 +26,59 @@ const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SESSION_CACHE_DIR = path.join(__dirname, ".session-cache");
 const SESSION_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "cookie.txt");
+const SNAPSHOT_META_FILE = path.join(SESSION_CACHE_DIR, "snapshot-meta.json");
 const DYNAMIC_SCHEDULE_PATH = path.join(__dirname, "dynamic-schedule.json");
 const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
+
+export const NEED_PLAYWRIGHT_EXIT_CODE = 42;
+export function shouldAutoRegisterEvent(event, userConfig) {
+  if (userConfig?.auto_register_enabled !== true) return false;
+  if (!Array.isArray(userConfig?.auto_register_days) || userConfig.auto_register_days.length === 0) {
+    return false;
+  }
+  if (event?.isAvailable !== true) return false;
+  if (event?.conflictInfo?.isConflict !== false) return false;
+  if (!Number.isInteger(event?.vnDay)) return false;
+  return userConfig.auto_register_days.includes(event.vnDay);
+}
+
+// shortcut: live IUH active register button HTML not yet captured; supports direct href GET if present, otherwise skips safely
+async function tryAutoRegisterEvent(event, { cookie, targetUrl, fetchImpl = fetch } = {}) {
+  const href = String(event?.registerHref || "").trim();
+  if (!href) {
+    return { ok: false, reason: "missing_register_href" };
+  }
+  try {
+    const resolvedUrl = new URL(href, targetUrl).toString();
+    const res = await fetchImpl(resolvedUrl, {
+      method: "GET",
+      headers: {
+        Cookie: cookie,
+        "User-Agent": BROWSER_UA,
+        Referer: targetUrl,
+      },
+    });
+    if (!res.ok) {
+      return { ok: false, reason: `HTTP ${res.status}` };
+    }
+    return { ok: true, url: resolvedUrl };
+  } catch (err) {
+    return { ok: false, reason: err?.message || "request_error" };
+  }
+}
+
+export const ALERT_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+
+export function canSendCooldownAlert(
+  lastAlertAtIso,
+  { cooldownMs = ALERT_COOLDOWN_MS, nowMs = Date.now(), force = false } = {}
+) {
+  if (force) return true;
+  if (!lastAlertAtIso) return true;
+  const lastMs = Date.parse(lastAlertAtIso);
+  if (!Number.isFinite(lastMs)) return true;
+  return nowMs - lastMs >= cooldownMs;
+}
 
 export function isDaytimeVn(now = new Date()) {
   const vnMinutes = ((now.getUTCHours() + 7) % 24) * 60 + now.getUTCMinutes();
@@ -34,13 +99,22 @@ function loadContentHelpers() {
 
 export const { parseModalDetails, findScheduleConflict, findRegisterControl } = loadContentHelpers();
 
-export function loadSchedule(
+export function loadScheduleWithMeta(
   envSchedule = process.env.SCHEDULE_JSON,
-  { dynamicPath = DYNAMIC_SCHEDULE_PATH, staticPath = STATIC_SCHEDULE_PATH } = {}
+  {
+    dynamicPath = DYNAMIC_SCHEDULE_PATH,
+    staticPath = STATIC_SCHEDULE_PATH,
+    maxStaleHours = Number(process.env.SYNC_STALE_HOURS ?? 36),
+    now = new Date(),
+  } = {}
 ) {
   if (envSchedule && envSchedule.trim()) {
     try {
-      return JSON.parse(envSchedule);
+      return {
+        schedule: JSON.parse(envSchedule),
+        scheduleSource: "env_json",
+        scheduleWarning: null,
+      };
     } catch {
       throw new Error("SCHEDULE_JSON không phải JSON hợp lệ");
     }
@@ -48,15 +122,50 @@ export function loadSchedule(
   if (dynamicPath && existsSync(dynamicPath)) {
     try {
       const dynamic = JSON.parse(readFileSync(dynamicPath, "utf8"));
-      if (Array.isArray(dynamic?.weekly_classes)) {
-        return dynamic;
+      const hasValidArray = Array.isArray(dynamic?.weekly_classes);
+      const isFailedSync = dynamic?.sync_status === "failed" || dynamic?.fetched_weeks === 0;
+      const isSuspiciousEmpty =
+        hasValidArray &&
+        dynamic.weekly_classes.length === 0 &&
+        !(dynamic.sync_status === "ok" && Number(dynamic.fetched_weeks) > 0);
+
+      if (hasValidArray && !isFailedSync && !isSuspiciousEmpty) {
+        const updatedMs = Date.parse(dynamic?.updated_at);
+        const ageHours = Number.isFinite(updatedMs) ? (now.getTime() - updatedMs) / 3600000 : NaN;
+        if (Number.isFinite(ageHours) && ageHours > maxStaleHours) {
+          return {
+            schedule: dynamic,
+            scheduleSource: "dynamic_stale",
+            scheduleWarning: `Lịch học động đã cũ (${ageHours.toFixed(1)}h), đồng bộ gần nhất có thể bị lỗi.`,
+          };
+        }
+        if (dynamic.sync_status === "partial" || dynamic.current_week_ok === false) {
+          return {
+            schedule: dynamic,
+            scheduleSource: "dynamic_partial",
+            scheduleWarning: "Lịch học động thiếu tuần hiện tại từ sv.iuh.edu.vn.",
+          };
+        }
+        return {
+          schedule: dynamic,
+          scheduleSource: "dynamic_ok",
+          scheduleWarning: null,
+        };
       }
-      console.warn("[watcher] dynamic-schedule.json thiếu weekly_classes, fallback sang schedule.json");
+      console.warn("[watcher] dynamic-schedule.json không hợp lệ hoặc rỗng bất thường, fallback sang schedule.json");
     } catch {
       console.warn("[watcher] dynamic-schedule.json lỗi JSON, fallback sang schedule.json");
     }
   }
-  return JSON.parse(readFileSync(staticPath, "utf8"));
+  return {
+    schedule: JSON.parse(readFileSync(staticPath, "utf8")),
+    scheduleSource: "fallback_static",
+    scheduleWarning: "Đang dùng lịch tĩnh schedule.json (chưa đồng bộ được lịch động từ sv.iuh.edu.vn).",
+  };
+}
+
+export function loadSchedule(envSchedule = process.env.SCHEDULE_JSON, opts = {}) {
+  return loadScheduleWithMeta(envSchedule, opts).schedule;
 }
 
 function loadInitialCookie() {
@@ -133,6 +242,11 @@ export function extractAllEvents(html, schedule) {
           : "✅ Trống lịch",
     };
 
+    const actionAnchor = tds.eq(5).find("a[href]").first();
+    const rawHref = (actionAnchor.attr("href") || "").trim();
+    const registerHref =
+      rawHref && rawHref !== "#" && !rawHref.toLowerCase().startsWith("javascript:") ? rawHref : "";
+
     events.push({
       id: eventId,
       title,
@@ -140,7 +254,11 @@ export function extractAllEvents(html, schedule) {
       rawStatus,
       isAvailable,
       slots,
+      vnDay: details?.vnDay || null,
+      registerHref,
       timeText: details?.timeText || "",
+      startIso: details?.startIso || "",
+      endIso: details?.endIso || "",
       location: details?.location || "",
       conflictInfo,
     });
@@ -215,9 +333,117 @@ function saveState(statePath, state) {
   // Chỉ lưu trạng thái sự kiện & cờ cảnh báo, tuyệt đối không lưu cookie hay thông tin đăng nhập
   const safeState = {
     notifiedIds: Array.isArray(state.notifiedIds) ? state.notifiedIds : [],
+    autoRegisteredIds: Array.isArray(state.autoRegisteredIds) ? state.autoRegisteredIds : [],
     sessionExpiredAlerted: Boolean(state.sessionExpiredAlerted),
+    lastSessionAlertAt: state.lastSessionAlertAt || null,
+    lastSyncAlertAt: state.lastSyncAlertAt || null,
+    lastSupabaseAlertAt: state.lastSupabaseAlertAt || null,
   };
   writeFileSync(statePath, `${JSON.stringify(safeState, null, 2)}\n`, "utf8");
+}
+
+function readSnapshotMeta() {
+  if (!existsSync(SNAPSHOT_META_FILE)) return { hash: "", updatedAt: "" };
+  try {
+    const parsed = JSON.parse(readFileSync(SNAPSHOT_META_FILE, "utf8"));
+    return {
+      hash: String(parsed?.hash || ""),
+      updatedAt: String(parsed?.updatedAt || ""),
+    };
+  } catch {
+    return { hash: "", updatedAt: "" };
+  }
+}
+
+function writeSnapshotMeta(meta) {
+  mkdirSync(SESSION_CACHE_DIR, { recursive: true });
+  writeFileSync(SNAPSHOT_META_FILE, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+}
+
+async function syncSnapshotSafe({
+  sessionOk,
+  events,
+  schedule,
+  scheduleSource,
+  scheduleWarning,
+  targetUrl,
+  state,
+  statePath,
+  webhookUrl,
+  force = false,
+}) {
+  if (!isSupabaseConfigured()) return;
+  try {
+    const nowIso = new Date().toISOString();
+    const snapshot = {
+      updated_at: nowIso,
+      target_url: targetUrl,
+      schedule_source: scheduleSource,
+      schedule_warning: scheduleWarning || null,
+      session_ok: Boolean(sessionOk),
+      events: Array.isArray(events) ? events : [],
+      weekly_classes: Array.isArray(schedule?.weekly_classes) ? schedule.weekly_classes : [],
+      buffer_minutes: Number(schedule?.buffer_minutes ?? 30),
+    };
+    const nextHash = hashSnapshotContent(snapshot);
+    const meta = readSnapshotMeta();
+    if (
+      !shouldUpsertSnapshot({
+        prevHash: meta.hash,
+        nextHash,
+        lastUpsertAt: meta.updatedAt,
+        force,
+      })
+    ) {
+      return;
+    }
+
+    const res = await upsertBotState(snapshot);
+    if (res.ok) {
+      writeSnapshotMeta({ hash: nextHash, updatedAt: nowIso });
+      if (state.lastSupabaseAlertAt) {
+        state.lastSupabaseAlertAt = null;
+        saveState(statePath, state);
+      }
+      console.log("[supabase] Đã đồng bộ bot_state snapshot.");
+    } else if (!res.skipped) {
+      console.warn("[supabase] Đồng bộ thất bại:", res.error);
+      if (canSendCooldownAlert(state.lastSupabaseAlertAt)) {
+        await sendDiscord(webhookUrl, {
+          content: `⚠️ **[IUH ĐRL Watcher] Lỗi đồng bộ Supabase** (có thể project Free đang bị pause): ${res.error}`,
+        }).catch(() => {});
+        state.lastSupabaseAlertAt = nowIso;
+        saveState(statePath, state);
+      }
+    }
+  } catch (err) {
+    console.warn("[supabase] Lỗi ngoại lệ khi đồng bộ:", err?.message || "unknown");
+  }
+}
+
+async function pushFcmSafe(payload) {
+  if (!payload) return;
+  try {
+    const serviceAccount = parseServiceAccount();
+    if (!serviceAccount || !isSupabaseConfigured()) return;
+
+    const tokRes = await fetchDeviceTokens();
+    if (!tokRes.ok || tokRes.tokens.length === 0) return;
+
+    const result = await sendFcmToTokens({
+      tokens: tokRes.tokens,
+      notification: payload.notification,
+      data: payload.data,
+      serviceAccount,
+    });
+    console.log(`[fcm] Đã gửi ${result.sent}/${tokRes.tokens.length} thiết bị (lỗi: ${result.failed}).`);
+    if (result.deadTokens.length > 0) {
+      const delRes = await deleteDeviceTokens(result.deadTokens);
+      console.log(`[fcm] Đã xóa ${delRes.deleted || 0} token UNREGISTERED khỏi Supabase.`);
+    }
+  } catch (err) {
+    console.warn("[fcm] Lỗi ngoại lệ khi gửi push:", err?.message || "unknown");
+  }
 }
 
 function sleep(ms) {
@@ -240,13 +466,28 @@ async function fetchEventsHtml(targetUrl, cookie) {
   return res.text();
 }
 
-async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, statePath, forceReport }) {
+async function pollOnce({
+  targetUrl,
+  session,
+  webhookUrl,
+  schedule,
+  scheduleSource,
+  scheduleWarning,
+  userConfig,
+  state,
+  statePath,
+  forceReport,
+}) {
   let html = await fetchEventsHtml(targetUrl, session.cookie);
   let parsed = extractAllEvents(html, schedule);
 
   if (!parsed.hasTable && !session.reloginAttemptedThisRun) {
     const hasCredentials = Boolean((process.env.IUH_USER || "").trim() && (process.env.IUH_PASS || "").trim());
     if (hasCredentials) {
+      if (process.env.SKIP_PLAYWRIGHT === "true") {
+        console.log("[watcher] Phiên hết hạn trên fast-path, thoát mã 42 để chạy Playwright relogin.");
+        process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
+      }
       session.reloginAttemptedThisRun = true;
       console.log("Phát hiện session hết hạn, đang thử tự động đăng nhập lại...");
       try {
@@ -266,6 +507,31 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
   const { hasTable, events } = parsed;
 
   if (!hasTable) {
+    await syncSnapshotSafe({
+      sessionOk: false,
+      events: [],
+      schedule,
+      scheduleSource,
+      scheduleWarning,
+      targetUrl,
+      state,
+      statePath,
+      webhookUrl,
+      force: true,
+    });
+
+    if (canSendCooldownAlert(state.lastSessionAlertAt, { force: forceReport })) {
+      await pushFcmSafe({
+        notification: {
+          title: "⚠️ IUH ĐRL — Phiên đăng nhập hết hạn",
+          body: "Bot không tự đăng nhập lại được. Kiểm tra Discord hoặc GitHub Actions.",
+        },
+        data: { type: "session_expired", targetUrl },
+      });
+      state.lastSessionAlertAt = new Date().toISOString();
+      saveState(statePath, state);
+    }
+
     if (!state.sessionExpiredAlerted || forceReport) {
       await sendDiscord(webhookUrl, {
         content: [
@@ -285,21 +551,58 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
     return { stop: true };
   }
 
-  if (state.sessionExpiredAlerted) {
+  if (state.sessionExpiredAlerted || state.lastSessionAlertAt) {
     state.sessionExpiredAlerted = false;
+    state.lastSessionAlertAt = null;
     saveState(statePath, state);
   }
+
+  const isScheduleDegraded =
+    scheduleSource === "fallback_static" ||
+    scheduleSource === "dynamic_stale" ||
+    scheduleSource === "dynamic_partial";
+  if (isScheduleDegraded) {
+    if (canSendCooldownAlert(state.lastSyncAlertAt)) {
+      await pushFcmSafe({
+        notification: {
+          title: "⚠️ IUH ĐRL — Cảnh báo đồng bộ lịch học",
+          body: scheduleWarning || "Bot đang dùng lịch dự phòng hoặc lịch cũ.",
+        },
+        data: { type: "sync_warning", scheduleSource, targetUrl },
+      });
+      state.lastSyncAlertAt = new Date().toISOString();
+      saveState(statePath, state);
+    }
+  } else if (state.lastSyncAlertAt) {
+    state.lastSyncAlertAt = null;
+    saveState(statePath, state);
+  }
+
+  await syncSnapshotSafe({
+    sessionOk: true,
+    events,
+    schedule,
+    scheduleSource,
+    scheduleWarning,
+    targetUrl,
+    state,
+    statePath,
+    webhookUrl,
+    force: forceReport,
+  });
+
+  const openEvents = events.filter((ev) => ev.isAvailable);
 
   if (forceReport) {
     await sendDiscord(
       webhookUrl,
       buildDiscordEmbedPayload(events, { targetUrl, isForceReport: true })
     );
+    await pushFcmSafe(buildFcmEventPushPayload(openEvents, events, { targetUrl, isForceReport: true }));
     console.log(`Đã gửi báo cáo thủ công (${events.length} sự kiện trên bảng).`);
     return { stop: true };
   }
 
-  const openEvents = events.filter((ev) => ev.isAvailable);
   const newEvents = openEvents.filter((ev) => !state.notifiedIds.includes(ev.id));
   if (newEvents.length > 0) {
     if (!isNotifyWindowVn()) {
@@ -313,7 +616,40 @@ async function pollOnce({ targetUrl, session, webhookUrl, schedule, state, state
       webhookUrl,
       buildDiscordEmbedPayload(openEvents, { newIdsSet, targetUrl, isForceReport: false })
     );
+    const fcmPayload = buildFcmEventPushPayload(newEvents, openEvents, { targetUrl, isForceReport: false });
+    if (fcmPayload) {
+      await pushFcmSafe(fcmPayload);
+    } else {
+      console.log("[fcm] Các sự kiện mới đều trùng lịch học, bỏ qua push FCM theo cấu hình F7.");
+    }
     state.notifiedIds.push(...newIdsSet);
+
+    if (userConfig?.auto_register_enabled) {
+      for (const ev of newEvents) {
+        if (!shouldAutoRegisterEvent(ev, userConfig) || state.autoRegisteredIds.includes(ev.id)) {
+          continue;
+        }
+        const regRes = await tryAutoRegisterEvent(ev, { cookie: session.cookie, targetUrl });
+        if (regRes.ok) {
+          state.autoRegisteredIds.push(ev.id);
+          await sendDiscord(webhookUrl, {
+            content: `🤖 **[IUH ĐRL Auto-Register]** Đã tự động gửi yêu cầu đăng ký: **${ev.title}** (${ev.timeText})`,
+          }).catch(() => {});
+          await pushFcmSafe({
+            notification: {
+              title: "✅ Đã tự động đăng ký ĐRL",
+              body: `${ev.title}${ev.timeText ? ` (${ev.timeText})` : ""}`,
+            },
+            data: { type: "auto_register_ok", eventId: String(ev.id), targetUrl },
+          });
+        } else {
+          await sendDiscord(webhookUrl, {
+            content: `⚠️ **[IUH ĐRL Auto-Register]** Không thể tự đăng ký **${ev.title}** (${regRes.reason}). Vui lòng mở link đăng ký thủ công: ${targetUrl}`,
+          }).catch(() => {});
+        }
+      }
+    }
+
     saveState(statePath, state);
     console.log(`Đã gửi Discord Embed cho ${newEvents.length} sự kiện mới (${openEvents.length} đang mở).`);
   } else {
@@ -333,22 +669,38 @@ async function main() {
   const pollIntervalMs = Math.max(1000, Number(process.env.POLL_INTERVAL_MS ?? 35000));
   const pollJitterMs = Math.max(0, Number(process.env.POLL_JITTER_MS ?? 5000));
 
+  const skipPlaywright = process.env.SKIP_PLAYWRIGHT === "true";
+  const hasCredentials = Boolean((process.env.IUH_USER || "").trim() && (process.env.IUH_PASS || "").trim());
   const session = {
     cookie: loadInitialCookie(),
     reloginAttemptedThisRun: false,
   };
 
-  if (!session.cookie && !(process.env.IUH_USER && process.env.IUH_PASS)) {
+  if (!session.cookie && !hasCredentials) {
     throw new Error("Thiếu IUH_COOKIE và không có IUH_USER/IUH_PASS để đăng nhập");
+  }
+  if (!session.cookie && hasCredentials && skipPlaywright) {
+    console.log("[watcher] Chưa có IUH_COOKIE trên fast-path, thoát mã 42 để chạy Playwright relogin.");
+    process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
   }
   if (!webhookUrl) throw new Error("Thiếu biến môi trường DISCORD_WEBHOOK_URL");
 
   const statePath = path.join(__dirname, "state.json");
-  const schedule = loadSchedule();
+  const { schedule, scheduleSource, scheduleWarning } = loadScheduleWithMeta();
+  const cfgRes = await fetchUserConfig();
+  const userConfig = cfgRes.config;
+  if (Number.isFinite(userConfig?.buffer_minutes) && userConfig.buffer_minutes >= 0) {
+    schedule.buffer_minutes = userConfig.buffer_minutes;
+  }
+  console.log(`[watcher] Nguồn lịch: ${scheduleSource}${scheduleWarning ? ` — ${scheduleWarning}` : ""}`);
   const rawState = JSON.parse(readFileSync(statePath, "utf8"));
   const state = {
     notifiedIds: Array.isArray(rawState.notifiedIds) ? rawState.notifiedIds : [],
+    autoRegisteredIds: Array.isArray(rawState.autoRegisteredIds) ? rawState.autoRegisteredIds : [],
     sessionExpiredAlerted: Boolean(rawState.sessionExpiredAlerted),
+    lastSessionAlertAt: rawState.lastSessionAlertAt || null,
+    lastSyncAlertAt: rawState.lastSyncAlertAt || null,
+    lastSupabaseAlertAt: rawState.lastSupabaseAlertAt || null,
   };
 
   const deadline = Date.now() + pollDurationMs;
@@ -363,6 +715,9 @@ async function main() {
         session,
         webhookUrl,
         schedule,
+        scheduleSource,
+        scheduleWarning,
+        userConfig,
         state,
         statePath,
         forceReport,

@@ -2,4 +2,9 @@ node_modules/
 schedule.json
 dynamic-schedule.json
 .session-cache/
-
+.env
+**/google-services.json
+mobile_app/build/
+mobile_app/.dart_tool/
+mobile_app/android/local.properties
+mobile_app/.flutter-plugins-dependencies

@@ -12,7 +12,9 @@ const SV_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "sv-cookie.txt");
 const DYNAMIC_SCHEDULE_PATH = path.join(__dirname, "dynamic-schedule.json");
 const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
 const BROWSER_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+
+export const NEED_PLAYWRIGHT_EXIT_CODE = 42;
 
 const PERIOD_TIMES = {
   1: ["06:30", "07:20"],
@@ -238,23 +240,33 @@ function saveSvCookie(cookieValue) {
   writeFileSync(SV_COOKIE_FILE, `${cleaned}\n`, "utf8");
 }
 
-// shortcut: POST field names pNgayHienTai/pLoaiLich inferred from portal convention; verify if live endpoint rejects
-async function fetchWeekHtml(dateStr, cookie) {
+export function buildWeekRequest(dateStr, cookie) {
   const body = new URLSearchParams({
     pNgayHienTai: dateStr,
     pLoaiLich: "0",
   });
-  const res = await fetch(SCHEDULE_ENDPOINT, {
-    method: "POST",
-    headers: {
-      Cookie: cookie,
-      "User-Agent": BROWSER_UA,
-      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "X-Requested-With": "XMLHttpRequest",
-      Referer: `${SV_ORIGIN}/lich-theo-tuan.html`,
+  return {
+    url: SCHEDULE_ENDPOINT,
+    options: {
+      method: "POST",
+      headers: {
+        Accept: "text/html, */*; q=0.01",
+        "Accept-Language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        Origin: SV_ORIGIN,
+        Referer: `${SV_ORIGIN}/lich-theo-tuan.html`,
+        "X-Requested-With": "XMLHttpRequest",
+        "User-Agent": BROWSER_UA,
+        Cookie: cookie,
+      },
+      body: body.toString(),
     },
-    body: body.toString(),
-  });
+  };
+}
+
+async function fetchWeekHtml(dateStr, cookie) {
+  const { url, options } = buildWeekRequest(dateStr, cookie);
+  const res = await fetch(url, options);
   if (!res.ok) {
     throw new Error(`Fetch sv.iuh.edu.vn HTTP ${res.status}`);
   }
@@ -292,6 +304,12 @@ export function shouldSyncSchedule({
     if (!Array.isArray(parsed?.weekly_classes) || !Number.isFinite(updatedMs)) {
       return { shouldSync: true, reason: "invalid" };
     }
+    if (
+      parsed.weekly_classes.length === 0 &&
+      (parsed.sync_status !== "ok" || Number(parsed.fetched_weeks) === 0)
+    ) {
+      return { shouldSync: true, reason: "invalid" };
+    }
     const ageHours = (now.getTime() - updatedMs) / 3600000;
     if (ageHours < maxAgeHours) {
       return { shouldSync: false, reason: "fresh", ageHours, existing: parsed };
@@ -306,12 +324,21 @@ export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
   const items = [];
   const visitedWeeks = [];
   let cursorDate = startDate;
+  let fetchedWeeks = 0;
+  let currentWeekOk = false;
 
   for (let w = 0; w < weeks && cursorDate; w++) {
     visitedWeeks.push(cursorDate);
     const html = await fetchWeek(cursorDate);
     if (isLoginPageHtml(html)) {
-      return { sessionExpired: true, failedWeek: cursorDate, items, visitedWeeks };
+      return {
+        sessionExpired: true,
+        failedWeek: cursorDate,
+        items,
+        visitedWeeks,
+        fetchedWeeks,
+        currentWeekOk,
+      };
     }
 
     const parsed = parseWeeklyScheduleHtml(html);
@@ -320,6 +347,9 @@ export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
       cursorDate = addDaysVnDate(cursorDate, 7);
       continue;
     }
+
+    fetchedWeeks += 1;
+    if (w === 0) currentWeekOk = true;
 
     console.log(
       parsed.items.length > 0
@@ -330,12 +360,13 @@ export async function collectScheduleWeeks({ startDate, weeks, fetchWeek }) {
     cursorDate = parsed.nextWeek || addDaysVnDate(cursorDate, 7);
   }
 
-  return { sessionExpired: false, items, visitedWeeks };
+  return { sessionExpired: false, items, visitedWeeks, fetchedWeeks, currentWeekOk };
 }
 
 export async function syncSchedule() {
   const maxAgeHours = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS ?? 20));
   const force = process.env.FORCE_SYNC_SCHEDULE === "true";
+  const skipPlaywright = process.env.SKIP_PLAYWRIGHT === "true";
   const check = shouldSyncSchedule({ maxAgeHours, force });
   if (!check.shouldSync) {
     console.log(
@@ -347,6 +378,10 @@ export async function syncSchedule() {
   let cookie = loadInitialSvCookie();
   let reloggedThisRun = false;
   if (!cookie) {
+    if (skipPlaywright) {
+      console.log("[sync-schedule] Thiếu cookie sv.iuh.edu.vn trên fast-path, thoát mã 42 để chạy Playwright.");
+      process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
+    }
     console.log("[sync-schedule] Chưa có cookie sv.iuh.edu.vn, đang đăng nhập...");
     cookie = (await loginSvWithPlaywright()).trim();
     if (!cookie) {
@@ -365,6 +400,10 @@ export async function syncSchedule() {
   });
 
   if (result.sessionExpired && !reloggedThisRun) {
+    if (skipPlaywright) {
+      console.log("[sync-schedule] Phiên hết hạn trên fast-path, thoát mã 42 để chạy Playwright.");
+      process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
+    }
     console.log(`[sync-schedule] Phiên hết hạn tại tuần ${result.failedWeek}, đang đăng nhập lại...`);
     cookie = (await loginSvWithPlaywright()).trim();
     if (!cookie) {
@@ -382,6 +421,10 @@ export async function syncSchedule() {
     throw new Error(`Phiên sv.iuh.edu.vn vẫn hết hạn tại tuần ${result.failedWeek} sau khi đăng nhập lại`);
   }
 
+  if (result.fetchedWeeks === 0) {
+    throw new Error("Không tìm thấy bảng lịch (table.fl-table) ở bất kỳ tuần nào; giữ nguyên dữ liệu lịch cũ.");
+  }
+
   const seen = new Set();
   const weekly_classes = [];
   for (const item of result.items) {
@@ -391,9 +434,17 @@ export async function syncSchedule() {
     weekly_classes.push(item);
   }
 
+  const sync_status = result.currentWeekOk ? "ok" : "partial";
+  if (sync_status === "partial") {
+    console.warn("[sync-schedule] Cảnh báo: thiếu bảng lịch của tuần hiện tại (tuần 1), gắn sync_status='partial'.");
+  }
+
   const payload = {
     updated_at: new Date().toISOString(),
     source: "sv.iuh.edu.vn",
+    sync_status,
+    fetched_weeks: result.fetchedWeeks,
+    current_week_ok: result.currentWeekOk,
     buffer_minutes: readBufferMinutes(),
     weekly_classes,
   };
@@ -402,7 +453,9 @@ export async function syncSchedule() {
   writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   renameSync(tmpPath, DYNAMIC_SCHEDULE_PATH);
 
-  console.log(`[sync-schedule] Đã đồng bộ ${weekly_classes.length} buổi học/thi (${weeks} tuần) -> dynamic-schedule.json`);
+  console.log(
+    `[sync-schedule] Đã đồng bộ ${weekly_classes.length} buổi học/thi (${result.fetchedWeeks}/${weeks} tuần, status=${sync_status}) -> dynamic-schedule.json`
+  );
   return payload;
 }
 

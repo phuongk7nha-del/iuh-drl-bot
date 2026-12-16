@@ -10,10 +10,22 @@ import {
   extractAllEvents,
   buildDiscordEmbedPayload,
   loadSchedule,
+  loadScheduleWithMeta,
   isDaytimeVn,
   isNotifyWindowVn,
+  canSendCooldownAlert,
+  shouldAutoRegisterEvent,
+  ALERT_COOLDOWN_MS,
 } from "./watcher.mjs";
-import { parseWeeklyScheduleHtml, shouldSyncSchedule, collectScheduleWeeks, isLoginPageHtml } from "./sync-schedule.mjs";
+import {
+  buildWeekRequest,
+  parseWeeklyScheduleHtml,
+  shouldSyncSchedule,
+  collectScheduleWeeks,
+  isLoginPageHtml,
+} from "./sync-schedule.mjs";
+import { hashSnapshotContent, shouldUpsertSnapshot } from "./supabase-sync.mjs";
+import { parseServiceAccount, classifyFcmError, sendFcmToTokens, buildFcmEventPushPayload } from "./fcm.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schedule = JSON.parse(readFileSync(path.join(__dirname, "schedule.json"), "utf8"));
@@ -284,7 +296,7 @@ try {
   const freshPath = path.join(tmpDir, "fresh.json");
   writeFileSync(
     freshPath,
-    JSON.stringify({ updated_at: "2026-12-15T10:00:00Z", weekly_classes: [] }) // 15h old
+    JSON.stringify({ updated_at: "2026-12-15T10:00:00Z", sync_status: "ok", fetched_weeks: 4, weekly_classes: [] }) // 15h old
   );
   const freshCheck = shouldSyncSchedule({ schedulePath: freshPath, maxAgeHours: 20, now });
   assert.strictEqual(freshCheck.shouldSync, false);
@@ -294,18 +306,89 @@ try {
   const stalePath = path.join(tmpDir, "stale.json");
   writeFileSync(
     stalePath,
-    JSON.stringify({ updated_at: "2026-12-15T04:00:00Z", weekly_classes: [] }) // 21h old
+    JSON.stringify({ updated_at: "2026-12-15T04:00:00Z", sync_status: "ok", fetched_weeks: 4, weekly_classes: [] }) // 21h old
   );
   const staleCheck = shouldSyncSchedule({ schedulePath: stalePath, maxAgeHours: 20, now });
   assert.strictEqual(staleCheck.shouldSync, true);
   assert.strictEqual(staleCheck.reason, "stale");
 
   assert.strictEqual(shouldSyncSchedule({ schedulePath: dynamicPath, maxAgeHours: 20, now }).reason, "invalid");
+
+  // 11b. shouldSyncSchedule rejects legacy/broken empty cache, allows valid empty holiday cache
+  const legacyEmptyPath = path.join(tmpDir, "legacy-empty.json");
+  writeFileSync(legacyEmptyPath, JSON.stringify({ updated_at: "2026-12-15T20:00:00Z", weekly_classes: [] }));
+  assert.strictEqual(shouldSyncSchedule({ schedulePath: legacyEmptyPath, maxAgeHours: 20, now }).reason, "invalid");
+
+  const validHolidayPath = path.join(tmpDir, "holiday-empty.json");
+  writeFileSync(
+    validHolidayPath,
+    JSON.stringify({
+      updated_at: "2026-12-15T20:00:00Z",
+      sync_status: "ok",
+      fetched_weeks: 4,
+      current_week_ok: true,
+      weekly_classes: [],
+    })
+  );
+  assert.strictEqual(shouldSyncSchedule({ schedulePath: validHolidayPath, maxAgeHours: 20, now }).shouldSync, false);
+
+  // 11c. loadScheduleWithMeta states: dynamic_ok (holiday empty), fallback_static (legacy empty), dynamic_partial, dynamic_stale
+  const holidayMeta = loadScheduleWithMeta("", { dynamicPath: validHolidayPath, staticPath, now });
+  assert.strictEqual(holidayMeta.scheduleSource, "dynamic_ok");
+  assert.strictEqual(holidayMeta.schedule.weekly_classes.length, 0);
+  assert.strictEqual(holidayMeta.scheduleWarning, null);
+
+  const legacyMeta = loadScheduleWithMeta("", { dynamicPath: legacyEmptyPath, staticPath, now });
+  assert.strictEqual(legacyMeta.scheduleSource, "fallback_static");
+  assert.strictEqual(legacyMeta.schedule.weekly_classes[0].subject, "Static");
+  assert.ok(legacyMeta.scheduleWarning);
+
+  const partialPath = path.join(tmpDir, "partial.json");
+  writeFileSync(
+    partialPath,
+    JSON.stringify({
+      updated_at: "2026-12-15T20:00:00Z",
+      sync_status: "partial",
+      fetched_weeks: 2,
+      current_week_ok: false,
+      weekly_classes: [{ subject: "Week2" }],
+    })
+  );
+  const partialMeta = loadScheduleWithMeta("", { dynamicPath: partialPath, staticPath, now });
+  assert.strictEqual(partialMeta.scheduleSource, "dynamic_partial");
+  assert.ok(partialMeta.scheduleWarning);
+
+  const staleDynamicPath = path.join(tmpDir, "stale-dynamic.json");
+  writeFileSync(
+    staleDynamicPath,
+    JSON.stringify({
+      updated_at: "2026-12-14T08:00:00Z", // 41h old vs now
+      sync_status: "ok",
+      fetched_weeks: 4,
+      current_week_ok: true,
+      weekly_classes: [{ subject: "OldDynamic" }],
+    })
+  );
+  const staleMeta = loadScheduleWithMeta("", { dynamicPath: staleDynamicPath, staticPath, maxStaleHours: 36, now });
+  assert.strictEqual(staleMeta.scheduleSource, "dynamic_stale");
+  assert.ok(staleMeta.scheduleWarning);
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }
 
-// 12. collectScheduleWeeks: sequential traversal + tolerates missing table on a week + detects login page
+// 12. buildWeekRequest & collectScheduleWeeks: sequential traversal + fetchedWeeks/currentWeekOk + login page
+const reqSpec = buildWeekRequest("07/12/2026", "ASP.NET_SessionId=xyz");
+assert.strictEqual(reqSpec.url, "https://sv.iuh.edu.vn/SinhVien/GetDanhSachLichTheoTuan");
+assert.strictEqual(reqSpec.options.method, "POST");
+assert.strictEqual(reqSpec.options.body, "pNgayHienTai=07%2F12%2F2026&pLoaiLich=0");
+assert.strictEqual(reqSpec.options.headers.Origin, "https://sv.iuh.edu.vn");
+assert.strictEqual(reqSpec.options.headers.Referer, "https://sv.iuh.edu.vn/lich-theo-tuan.html");
+assert.strictEqual(reqSpec.options.headers["X-Requested-With"], "XMLHttpRequest");
+assert.strictEqual(reqSpec.options.headers["Content-Type"], "application/x-www-form-urlencoded; charset=UTF-8");
+assert.strictEqual(reqSpec.options.headers.Accept, "text/html, */*; q=0.01");
+assert.ok(reqSpec.options.headers["Accept-Language"].includes("vi-VN"));
+assert.strictEqual(reqSpec.options.headers.Cookie, "ASP.NET_SessionId=xyz");
+
 const week1Html = fixtureWeekHtml;
 const week3Html = fixtureWeekHtml
   .replace(/14\/12\/2026/g, "28/12/2026")
@@ -325,6 +408,16 @@ const seqRes = await collectScheduleWeeks({
 assert.strictEqual(seqRes.sessionExpired, false);
 assert.deepStrictEqual(seqRes.visitedWeeks, ["14/12/2026", "21/12/2026", "28/12/2026"]);
 assert.strictEqual(seqRes.items.length, 6);
+assert.strictEqual(seqRes.fetchedWeeks, 2);
+assert.strictEqual(seqRes.currentWeekOk, true);
+
+const missingWeek1Res = await collectScheduleWeeks({
+  startDate: "14/12/2026",
+  weeks: 2,
+  fetchWeek: async (d) => (d === "14/12/2026" ? "<div>Chưa có lịch</div>" : week3Html),
+});
+assert.strictEqual(missingWeek1Res.fetchedWeeks, 1);
+assert.strictEqual(missingWeek1Res.currentWeekOk, false);
 
 assert.strictEqual(isLoginPageHtml(mockLoginHtml), true);
 const expiredRes = await collectScheduleWeeks({
@@ -334,5 +427,99 @@ const expiredRes = await collectScheduleWeeks({
 });
 assert.strictEqual(expiredRes.sessionExpired, true);
 assert.strictEqual(expiredRes.failedWeek, "14/12/2026");
+
+// 13. Phase 1: Optional Firebase + FCM error classification (UNREGISTERED vs INVALID_ARGUMENT)
+assert.strictEqual(parseServiceAccount(""), null);
+assert.strictEqual(parseServiceAccount(undefined), null);
+assert.deepStrictEqual(
+  classifyFcmError(404, { error: { status: "NOT_FOUND", details: [{ errorCode: "UNREGISTERED" }] } }),
+  { shouldDeleteToken: true, code: "UNREGISTERED" }
+);
+assert.deepStrictEqual(
+  classifyFcmError(400, { error: { status: "INVALID_ARGUMENT", details: [{ errorCode: "INVALID_ARGUMENT" }] } }),
+  { shouldDeleteToken: false, code: "INVALID_ARGUMENT" }
+);
+assert.deepStrictEqual(
+  classifyFcmError(500, { error: { status: "INTERNAL" } }),
+  { shouldDeleteToken: false, code: "INTERNAL" }
+);
+
+const mockFcmResult = await sendFcmToTokens({
+  tokens: ["tok-ok", "tok-unreg", "tok-bad-payload"],
+  notification: { title: "Test", body: "Body" },
+  data: { count: 2 },
+  serviceAccount: { project_id: "demo-proj", client_email: "a@b.c", private_key: "k" },
+  accessTokenOverride: "mock-oauth-token",
+  fetchImpl: async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const tok = body.message.token;
+    if (tok === "tok-ok") return new Response(JSON.stringify({ name: "msg/1" }), { status: 200 });
+    if (tok === "tok-unreg") {
+      return new Response(
+        JSON.stringify({ error: { status: "NOT_FOUND", details: [{ errorCode: "UNREGISTERED" }] } }),
+        { status: 404 }
+      );
+    }
+    return new Response(
+      JSON.stringify({ error: { status: "INVALID_ARGUMENT", details: [{ errorCode: "INVALID_ARGUMENT" }] } }),
+      { status: 400 }
+    );
+  },
+});
+assert.strictEqual(mockFcmResult.sent, 1);
+assert.strictEqual(mockFcmResult.failed, 2);
+assert.deepStrictEqual(mockFcmResult.deadTokens, ["tok-unreg"]);
+
+// 14. Phase 1: F7 push filter (only push when >= 1 non-conflicting new event; FORCE_REPORT always pushes)
+const conflictOnlyEv = { id: "10", title: "Trùng", isAvailable: true, conflictInfo: { isConflict: true } };
+const freeEv = { id: "11", title: "Hội thảo AI", timeText: "08:00 - 10:00", isAvailable: true, conflictInfo: { isConflict: false } };
+assert.strictEqual(buildFcmEventPushPayload([conflictOnlyEv], [conflictOnlyEv], { targetUrl, isForceReport: false }), null);
+
+const f7Payload = buildFcmEventPushPayload([conflictOnlyEv, freeEv], [conflictOnlyEv, freeEv], {
+  targetUrl,
+  isForceReport: false,
+});
+assert.ok(f7Payload.notification.title.includes("1 sự kiện trống lịch mới"));
+assert.ok(f7Payload.notification.body.includes("Hội thảo AI"));
+assert.strictEqual(f7Payload.data.count, "1");
+
+const forceFcmPayload = buildFcmEventPushPayload([], [conflictOnlyEv], { targetUrl, isForceReport: true });
+assert.ok(forceFcmPayload.notification.title.includes("Báo cáo thủ công (1 sự kiện)"));
+
+// 15. Phase 1: F4 cooldown (4h) & Supabase snapshot heartbeat (20m)
+const baseMs = Date.parse("2026-12-16T08:00:00Z");
+assert.strictEqual(canSendCooldownAlert(null, { nowMs: baseMs }), true);
+assert.strictEqual(canSendCooldownAlert("2026-12-16T05:00:00Z", { nowMs: baseMs }), false); // 3h < 4h
+assert.strictEqual(canSendCooldownAlert("2026-12-16T03:59:00Z", { nowMs: baseMs }), true); // > 4h
+assert.strictEqual(canSendCooldownAlert("2026-12-16T07:55:00Z", { nowMs: baseMs, force: true }), true);
+assert.strictEqual(ALERT_COOLDOWN_MS, 4 * 60 * 60 * 1000);
+
+const snapA = { updated_at: "2026-12-16T08:00:00Z", session_ok: true, events: [freeEv], weekly_classes: [], buffer_minutes: 30 };
+const snapB = { ...snapA, updated_at: "2026-12-16T08:05:00Z" };
+const hashA = hashSnapshotContent(snapA);
+const hashB = hashSnapshotContent(snapB);
+assert.strictEqual(hashA, hashB);
+assert.strictEqual(
+  shouldUpsertSnapshot({ prevHash: hashA, nextHash: hashB, lastUpsertAt: "2026-12-16T07:50:00Z", nowMs: baseMs }),
+  false
+);
+assert.strictEqual(
+  shouldUpsertSnapshot({ prevHash: hashA, nextHash: hashB, lastUpsertAt: "2026-12-16T07:35:00Z", nowMs: baseMs }),
+  true
+);
+assert.strictEqual(
+  shouldUpsertSnapshot({ prevHash: hashA, nextHash: "other-hash", lastUpsertAt: "2026-12-16T07:59:00Z", nowMs: baseMs }),
+  true
+);
+
+// 16. Phase 2: shouldAutoRegisterEvent (2-way user_config)
+const freeFri = { isAvailable: true, vnDay: 6, conflictInfo: { isConflict: false } };
+const busyFri = { isAvailable: true, vnDay: 6, conflictInfo: { isConflict: true } };
+const closedFri = { isAvailable: false, vnDay: 6, conflictInfo: { isConflict: false } };
+assert.strictEqual(shouldAutoRegisterEvent(freeFri, { auto_register_enabled: false, auto_register_days: [6] }), false);
+assert.strictEqual(shouldAutoRegisterEvent(busyFri, { auto_register_enabled: true, auto_register_days: [6] }), false);
+assert.strictEqual(shouldAutoRegisterEvent(closedFri, { auto_register_enabled: true, auto_register_days: [6] }), false);
+assert.strictEqual(shouldAutoRegisterEvent(freeFri, { auto_register_enabled: true, auto_register_days: [2, 4] }), false);
+assert.strictEqual(shouldAutoRegisterEvent(freeFri, { auto_register_enabled: true, auto_register_days: [6, 8] }), true);
 
 console.log("All checks passed!");
