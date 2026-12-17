@@ -3,8 +3,8 @@
     "4349"
   ],
   "autoRegisteredIds": [],
-  "sessionExpiredAlerted": true,
-  "lastSessionAlertAt": "2026-12-17T10:07:26.735Z",
+  "sessionExpiredAlerted": false,
+  "lastSessionAlertAt": null,
   "lastSyncAlertAt": null,
   "lastSupabaseAlertAt": null
 }
