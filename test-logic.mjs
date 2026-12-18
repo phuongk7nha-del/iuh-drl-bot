@@ -16,6 +16,7 @@ import {
   canSendCooldownAlert,
   shouldAutoRegisterEvent,
   mergeSetCookieHeaders,
+  resolveScheduleFromBotState,
   ALERT_COOLDOWN_MS,
 } from "./watcher.mjs";
 import {
@@ -573,5 +574,43 @@ assert.strictEqual(
   ]),
   "PHPSESSID=abc"
 );
+
+// 18. Supabase bot_state schedule fallback
+assert.strictEqual(resolveScheduleFromBotState(null), null);
+assert.strictEqual(resolveScheduleFromBotState({ weekly_classes: [] }), null);
+const sbFresh = resolveScheduleFromBotState(
+  {
+    schedule_updated_at: "2026-12-18T10:00:00Z",
+    schedule_source: "dynamic_ok",
+    buffer_minutes: 25,
+    weekly_classes: [{ day: 2, start: "07:20", end: "09:50", subject: "Toán" }],
+  },
+  { now: new Date("2026-12-18T12:00:00Z"), maxStaleHours: 36 }
+);
+assert.strictEqual(sbFresh.scheduleSource, "dynamic_ok");
+assert.strictEqual(sbFresh.schedule.buffer_minutes, 25);
+assert.strictEqual(sbFresh.scheduleWarning, null);
+
+const sbStale = resolveScheduleFromBotState(
+  {
+    schedule_updated_at: "2026-12-16T00:00:00Z",
+    schedule_source: "dynamic_ok",
+    weekly_classes: [{ day: 2, start: "07:20", end: "09:50", subject: "Toán" }],
+  },
+  { now: new Date("2026-12-18T12:00:00Z"), maxStaleHours: 36 }
+);
+assert.strictEqual(sbStale.scheduleSource, "dynamic_stale");
+assert.ok(sbStale.scheduleWarning.includes("Supabase"));
+
+const sbPartial = resolveScheduleFromBotState(
+  {
+    schedule_updated_at: "2026-12-18T10:00:00Z",
+    schedule_source: "dynamic_partial",
+    weekly_classes: [{ day: 2, start: "07:20", end: "09:50", subject: "Toán" }],
+  },
+  { now: new Date("2026-12-18T12:00:00Z"), maxStaleHours: 36 }
+);
+assert.strictEqual(sbPartial.scheduleSource, "dynamic_partial");
+assert.ok(sbPartial.scheduleWarning);
 
 console.log("All checks passed!");

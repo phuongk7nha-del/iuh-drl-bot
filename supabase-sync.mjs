@@ -77,6 +77,28 @@ export async function upsertBotState(snapshot, { env = process.env, fetchImpl = 
   }
 }
 
+export async function fetchBotState({ env = process.env, fetchImpl = fetch } = {}) {
+  const { url, key } = getSupabaseConfig(env);
+  if (!url || !key) return { ok: false, skipped: true, snapshot: null };
+
+  try {
+    const res = await fetchImpl(`${url}/rest/v1/bot_state?id=eq.default&select=snapshot,updated_at&limit=1`, {
+      method: "GET",
+      headers: buildAuthHeaders(key),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      return { ok: false, snapshot: null, error: `Supabase HTTP ${res.status}: ${detail.slice(0, 140)}` };
+    }
+    const rows = await res.json();
+    const row = Array.isArray(rows) ? rows[0] : null;
+    return { ok: true, snapshot: row?.snapshot || null, updatedAt: row?.updated_at || null };
+  } catch (err) {
+    return { ok: false, snapshot: null, error: err?.message || "Supabase fetch bot_state error" };
+  }
+}
+
 export async function fetchDeviceTokens({ env = process.env, fetchImpl = fetch } = {}) {
   const { url, key } = getSupabaseConfig(env);
   if (!url || !key) return { ok: false, skipped: true, tokens: [] };

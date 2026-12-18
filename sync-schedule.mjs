@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cheerio from "cheerio";
 import { loginSvWithPlaywright } from "./auth-relogin.mjs";
+import { isSupabaseConfigured, fetchBotState, upsertBotState } from "./supabase-sync.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SV_ORIGIN = "https://sv.iuh.edu.vn";
@@ -283,7 +284,7 @@ export function buildWeekRequest(dateStr, cookie) {
 
 async function fetchWeekHtml(dateStr, cookie) {
   const { url, options } = buildWeekRequest(dateStr, cookie);
-  const res = await fetch(url, options);
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(20000) });
   if (!res.ok) {
     throw new Error(`Fetch sv.iuh.edu.vn HTTP ${res.status}`);
   }
@@ -360,9 +361,12 @@ export async function collectScheduleWeeks({
   for (let w = 0; w < weeks && cursorDate; w++) {
     visitedWeeks.push(cursorDate);
     const bounds = getWeekBoundsFromVnDate(cursorDate);
+    const weekT0 = Date.now();
     const fetched = await fetchWeek(cursorDate);
+    const weekSec = ((Date.now() - weekT0) / 1000).toFixed(1);
     const html = typeof fetched === "string" ? fetched : String(fetched?.html || "");
     if (isLoginPageHtml(html)) {
+      console.log(`[sync-schedule] Tuần ${cursorDate}: phiên hết hạn (${weekSec}s).`);
       const failedDiag = {
         status: typeof fetched === "object" && fetched ? (fetched.status ?? null) : null,
         location: typeof fetched === "object" && fetched ? (fetched.location || "") : "",
@@ -386,7 +390,7 @@ export async function collectScheduleWeeks({
 
     const parsed = parseWeeklyScheduleHtml(html);
     if (!parsed.hasTable) {
-      console.log(`[sync-schedule] Tuần ${cursorDate}: chưa có bảng lịch, tiếp tục tuần kế tiếp.`);
+      console.log(`[sync-schedule] Tuần ${cursorDate}: chưa có bảng lịch (${weekSec}s), tiếp tục tuần kế tiếp.`);
       if (bounds) {
         schedulesByWeek.push({ ...bounds, has_table: false, classes: [] });
       }
@@ -406,8 +410,8 @@ export async function collectScheduleWeeks({
 
     console.log(
       parsed.items.length > 0
-        ? `[sync-schedule] Tuần ${cursorDate}: tìm thấy ${parsed.items.length} buổi.`
-        : `[sync-schedule] Tuần ${cursorDate}: bảng lịch trống.`
+        ? `[sync-schedule] Tuần ${cursorDate}: tìm thấy ${parsed.items.length} buổi (${weekSec}s).`
+        : `[sync-schedule] Tuần ${cursorDate}: bảng lịch trống (${weekSec}s).`
     );
     items.push(...parsed.items);
     cursorDate = parsed.nextWeek || addDaysVnDate(cursorDate, 7);
@@ -443,7 +447,9 @@ export async function syncSchedule() {
       process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
     }
     console.log("[sync-schedule] Chưa có cookie sv.iuh.edu.vn, đang đăng nhập...");
+    const loginT0 = Date.now();
     cookie = (await loginSvWithPlaywright()).trim();
+    console.log(`[sync-schedule] Làm mới phiên sv.iuh.edu.vn hoàn tất sau ${((Date.now() - loginT0) / 1000).toFixed(1)}s.`);
     if (!cookie) {
       throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
     }
@@ -469,7 +475,9 @@ export async function syncSchedule() {
       process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
     }
     console.log(`[sync-schedule] Phiên hết hạn tại tuần ${result.failedWeek}, đang đăng nhập lại...`);
+    const loginT0 = Date.now();
     cookie = (await loginSvWithPlaywright()).trim();
+    console.log(`[sync-schedule] Làm mới phiên sv.iuh.edu.vn hoàn tất sau ${((Date.now() - loginT0) / 1000).toFixed(1)}s.`);
     if (!cookie) {
       throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
     }
@@ -526,6 +534,36 @@ export async function syncSchedule() {
   console.log(
     `[sync-schedule] Đã đồng bộ ${weekly_classes.length} buổi học/thi (${result.fetchedWeeks}/${weeks} tuần, status=${sync_status}) -> dynamic-schedule.json`
   );
+
+  if (isSupabaseConfigured()) {
+    try {
+      const existing = await fetchBotState();
+      const baseSnapshot = existing.ok && existing.snapshot && typeof existing.snapshot === "object"
+        ? existing.snapshot
+        : {};
+      const nextSnapshot = {
+        ...baseSnapshot,
+        updated_at: baseSnapshot.updated_at || payload.updated_at,
+        schedule_updated_at: payload.updated_at,
+        schedule_source: sync_status === "ok" ? "dynamic_ok" : "dynamic_partial",
+        schedule_warning: sync_status === "partial"
+          ? "Lịch học động thiếu tuần hiện tại từ sv.iuh.edu.vn."
+          : null,
+        weekly_classes,
+        schedules_by_week: result.schedulesByWeek,
+        buffer_minutes: payload.buffer_minutes,
+      };
+      const upRes = await upsertBotState(nextSnapshot);
+      if (upRes.ok) {
+        console.log("[sync-schedule] Đã đồng bộ lịch 4 tuần lên Supabase bot_state.");
+      } else if (!upRes.skipped) {
+        console.warn("[sync-schedule] Đồng bộ Supabase bot_state thất bại:", upRes.error);
+      }
+    } catch (err) {
+      console.warn("[sync-schedule] Lỗi ngoại lệ khi đồng bộ Supabase bot_state:", err?.message || "unknown");
+    }
+  }
+
   return payload;
 }
 

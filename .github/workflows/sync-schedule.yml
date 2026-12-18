@@ -1,0 +1,84 @@
+name: Sync IUH Student Schedule
+
+on:
+  schedule:
+    # Twice daily: 05:30 and 12:30 GMT+7 (22:30 and 05:30 UTC)
+    - cron: "30 22 * * *"
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-schedule
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Restore & save schedule cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dynamic-schedule.json
+            .session-cache/sv-cookie.txt
+          key: sv-schedule-cache-${{ github.run_id }}
+          restore-keys: sv-schedule-cache-
+
+      - name: Sync student schedule (fast-path)
+        id: sync_fast
+        env:
+          IUH_USER: ${{ secrets.IUH_USER }}
+          IUH_PASS: ${{ secrets.IUH_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+          SCHEDULE_JSON: ${{ secrets.SCHEDULE_JSON }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SYNC_INTERVAL_HOURS: "6"
+          SYNC_WEEKS: "4"
+          FORCE_SYNC_SCHEDULE: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          SKIP_PLAYWRIGHT: "true"
+        run: |
+          set +e
+          node ./sync-schedule.mjs
+          rc=$?
+          set -e
+          if [ "$rc" -eq 42 ]; then
+            echo "need_playwright=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+      - name: Install Playwright Chromium (slow-path)
+        if: steps.sync_fast.outputs.need_playwright == 'true'
+        run: npx playwright install chromium --with-deps
+
+      - name: Sync student schedule (Playwright)
+        if: steps.sync_fast.outputs.need_playwright == 'true'
+        env:
+          IUH_USER: ${{ secrets.IUH_USER }}
+          IUH_PASS: ${{ secrets.IUH_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+          SCHEDULE_JSON: ${{ secrets.SCHEDULE_JSON }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SYNC_INTERVAL_HOURS: "6"
+          SYNC_WEEKS: "4"
+          FORCE_SYNC_SCHEDULE: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+        run: node ./sync-schedule.mjs

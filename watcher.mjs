@@ -9,6 +9,7 @@ import {
   hashSnapshotContent,
   shouldUpsertSnapshot,
   upsertBotState,
+  fetchBotState,
   fetchDeviceTokens,
   deleteDeviceTokens,
   fetchUserConfig,
@@ -166,6 +167,45 @@ export function loadScheduleWithMeta(
 
 export function loadSchedule(envSchedule = process.env.SCHEDULE_JSON, opts = {}) {
   return loadScheduleWithMeta(envSchedule, opts).schedule;
+}
+
+export function resolveScheduleFromBotState(
+  snapshot,
+  { maxStaleHours = Number(process.env.SYNC_STALE_HOURS ?? 36), now = new Date() } = {}
+) {
+  if (!Array.isArray(snapshot?.weekly_classes) || snapshot.weekly_classes.length === 0) {
+    return null;
+  }
+  const updatedAt = snapshot.schedule_updated_at || snapshot.updated_at || "";
+  const updatedMs = Date.parse(updatedAt);
+  const ageHours = Number.isFinite(updatedMs) ? (now.getTime() - updatedMs) / 3600000 : NaN;
+  const isPartial = snapshot.schedule_source === "dynamic_partial";
+  const schedule = {
+    updated_at: updatedAt,
+    buffer_minutes: Number(snapshot.buffer_minutes ?? 30),
+    weekly_classes: snapshot.weekly_classes,
+    schedules_by_week: Array.isArray(snapshot.schedules_by_week) ? snapshot.schedules_by_week : [],
+    sync_status: isPartial ? "partial" : "ok",
+  };
+  if (Number.isFinite(ageHours) && ageHours > maxStaleHours) {
+    return {
+      schedule,
+      scheduleSource: "dynamic_stale",
+      scheduleWarning: `Lịch học trên Supabase đã cũ (${ageHours.toFixed(1)}h), đồng bộ gần nhất có thể bị lỗi.`,
+    };
+  }
+  if (isPartial) {
+    return {
+      schedule,
+      scheduleSource: "dynamic_partial",
+      scheduleWarning: snapshot.schedule_warning || "Lịch học động thiếu tuần hiện tại từ sv.iuh.edu.vn.",
+    };
+  }
+  return {
+    schedule,
+    scheduleSource: "dynamic_ok",
+    scheduleWarning: null,
+  };
 }
 
 function loadInitialCookie() {
@@ -735,7 +775,15 @@ async function main() {
   if (!webhookUrl) throw new Error("Thiếu biến môi trường DISCORD_WEBHOOK_URL");
 
   const statePath = path.join(__dirname, "state.json");
-  const { schedule, scheduleSource, scheduleWarning } = loadScheduleWithMeta();
+  let { schedule, scheduleSource, scheduleWarning } = loadScheduleWithMeta();
+  if ((scheduleSource === "fallback_static" || scheduleSource === "fallback_env_json") && isSupabaseConfigured()) {
+    const bsRes = await fetchBotState();
+    const fromSupabase = bsRes.ok ? resolveScheduleFromBotState(bsRes.snapshot) : null;
+    if (fromSupabase) {
+      ({ schedule, scheduleSource, scheduleWarning } = fromSupabase);
+      console.log("[watcher] Đã nạp lịch học từ Supabase bot_state (chưa có dynamic-schedule.json local).");
+    }
+  }
   const cfgRes = await fetchUserConfig();
   const userConfig = cfgRes.config;
   if (Number.isFinite(userConfig?.buffer_minutes) && userConfig.buffer_minutes >= 0) {
