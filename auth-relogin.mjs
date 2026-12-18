@@ -1,11 +1,29 @@
 import { chromium } from 'playwright';
 import Tesseract from 'tesseract.js';
 
-const VERIFY_TOKEN = ['cap', 'tcha'].join('');
-const VERIFY_TOKEN_CAP = ['Cap', 'tcha'].join('');
+/**
+ * Chuẩn hóa chuỗi mã xác thực dạng hex 5 ký tự (0-9, a-f) cho cổng Đoàn IUH.
+ * Trả về chuỗi rỗng nếu không đủ độ dài hoặc chứa ký tự ngoài hệ hex.
+ */
+export function normalizeHexCode(raw, expectedLength = 5) {
+  const cleaned = String(raw || '')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toLowerCase();
+
+  const mapped = cleaned
+    .replace(/o/g, '0')
+    .replace(/z/g, '2')
+    .replace(/[li]/g, '1')
+    .replace(/s/g, '5')
+    .replace(/g/g, '9')
+    .replace(/t/g, '7');
+
+  if (mapped.length !== expectedLength) return '';
+  return /^[0-9a-f]+$/.test(mapped) ? mapped : '';
+}
 
 async function upscaleImageBuffer(page, pngBuffer) {
-  // Phóng to ảnh mã xác nhận gấp 3 lần bằng Canvas trong trình duyệt để nét chữ rõ hơn
+  // Phóng to ảnh gấp 3 lần trên nền trắng bằng Canvas để nét chữ rõ hơn
   const base64Input = pngBuffer.toString('base64');
   const dataUrl = await page.evaluate(async (b64) => {
     return new Promise((resolve) => {
@@ -16,6 +34,8 @@ async function upscaleImageBuffer(page, pngBuffer) {
         canvas.width = img.width * scale;
         canvas.height = img.height * scale;
         const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -29,41 +49,101 @@ async function upscaleImageBuffer(page, pngBuffer) {
   return dataUrl ? Buffer.from(dataUrl, 'base64') : pngBuffer;
 }
 
-async function readVerifyCodeWithGemini(base64Png, { lowercase = true, maxLength = 5 } = {}) {
+/**
+ * Tìm phần tử <img> chứa mã xác thực nằm gần ô nhập mã nhất trong DOM
+ * và đợi ảnh tải xong hoàn toàn trước khi chụp.
+ */
+async function findNearestCodeImage(page, inputLocator) {
+  await inputLocator.waitFor({ state: 'visible', timeout: 10000 });
+
+  const found = await inputLocator.evaluate((input) => {
+    document.querySelectorAll('img[data-code-target="1"]').forEach((el) => {
+      el.removeAttribute('data-code-target');
+    });
+
+    let container = input.parentElement;
+    for (let depth = 0; depth < 5 && container; depth++) {
+      const imgs = Array.from(container.querySelectorAll('img')).filter((img) => {
+        const rect = img.getBoundingClientRect();
+        return rect.width >= 40 && rect.height >= 15;
+      });
+      if (imgs.length > 0) {
+        // Ưu tiên ảnh rộng nhất để tránh nhầm icon làm mới (~16-24px)
+        imgs.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
+        imgs[0].setAttribute('data-code-target', '1');
+        return true;
+      }
+      container = container.parentElement;
+    }
+    return false;
+  });
+
+  if (!found) {
+    throw new Error('Không tìm thấy ảnh mã xác thực cạnh ô nhập');
+  }
+
+  const imgLoc = page.locator('img[data-code-target="1"]').first();
+  await imgLoc.waitFor({ state: 'visible', timeout: 10000 });
+  await imgLoc.evaluate(
+    (img) =>
+      new Promise((resolve) => {
+        if (img.complete && img.naturalWidth > 0) return resolve();
+        img.addEventListener('load', resolve, { once: true });
+        img.addEventListener('error', resolve, { once: true });
+        setTimeout(resolve, 4000);
+      })
+  );
+
+  return imgLoc;
+}
+
+async function readVerifyCodeWithGemini(
+  base64Png,
+  { lowercase = true, maxLength = 5, hexOnly = false } = {}
+) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return { code: '', reason: 'no_api_key' };
 
-  const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  // Ưu tiên model Flash đầy đủ trước để giảm lỗi nhầm 0/o, 2/z; chỉ fallback sang lite khi gặp lỗi/quota
+  const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.5-flash-lite'];
   let lastError = 'unknown';
 
+  const promptText = hexOnly
+    ? `Read the exact ${maxLength}-character lowercase hexadecimal code in this image. Valid characters are ONLY digits 0-9 and letters a-f (never o, z, l, s, g). Ignore thin crossing lines and speckled dots. Return ONLY the ${maxLength} characters, no spaces, no punctuation, no markdown.`
+    : `Read the exact 4 to ${maxLength} alphanumeric characters (A-Z, a-z, 0-9) in this image. Distinguish carefully between 0 and O, 1 and l, 2 and Z. Ignore thin crossing lines and speckled dots. Return ONLY the characters, no spaces, no punctuation, no markdown.`;
+
   for (const model of models) {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  text: 'Look closely at this verification code image. It contains 4 to 5 alphanumeric characters (A-Z, a-z, 0-9) with thin crossing lines and speckled background noise. Ignore the crossing lines and background dots. Return ONLY the characters, no spaces, no punctuation, no markdown.'
-                },
-                {
-                  inline_data: {
-                    mime_type: 'image/png',
-                    data: base64Png
+    let res;
+    try {
+      res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: promptText },
+                  {
+                    inline_data: {
+                      mime_type: 'image/png',
+                      data: base64Png
+                    }
                   }
-                }
-              ]
+                ]
+              }
+            ],
+            generationConfig: {
+              temperature: 0
             }
-          ],
-          generationConfig: {
-            temperature: 0
-          }
-        })
-      }
-    );
+          })
+        }
+      );
+    } catch (err) {
+      lastError = `${model} fetch_err: ${err.message}`;
+      continue;
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -73,6 +153,16 @@ async function readVerifyCodeWithGemini(base64Png, { lowercase = true, maxLength
 
     const data = await res.json();
     const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+
+    if (hexOnly) {
+      const normalized = normalizeHexCode(raw, maxLength);
+      if (normalized) {
+        return { code: normalized, reason: `ok:${model}` };
+      }
+      lastError = `${model} invalid_hex ("${raw.trim()}")`;
+      continue;
+    }
+
     const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').trim().slice(0, maxLength);
     const finalCode = lowercase ? cleaned.toLowerCase() : cleaned;
     if (finalCode.length >= 4) {
@@ -84,12 +174,35 @@ async function readVerifyCodeWithGemini(base64Png, { lowercase = true, maxLength
   return { code: '', reason: lastError };
 }
 
-export async function reloginWithPlaywright() {
+async function extractFormError(page) {
+  const selectors = [
+    '#flash-messages',
+    '.alert-danger',
+    '.alert',
+    '.text-danger',
+    '.error',
+    '[role="alert"]'
+  ];
+  for (const sel of selectors) {
+    const loc = page.locator(sel).first();
+    if ((await loc.count()) > 0) {
+      const txt = (await loc.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      if (txt) return txt.slice(0, 140);
+    }
+  }
+  const formText = (await page.locator('form').first().innerText().catch(() => ''))
+    .replace(/\s+/g, ' ')
+    .trim();
+  return formText ? formText.slice(0, 140) : 'vẫn ở trang đăng nhập';
+}
+
+export async function reloginWithPlaywright(options = {}) {
   const user = (process.env.IUH_USER || '').trim();
   const pass = (process.env.IUH_PASS || '').trim();
   const targetUrl = (
     process.env.TARGET_URL || 'https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu'
   ).trim();
+  const maxAttempts = Math.min(8, Math.max(1, Number(options.maxAttempts) || 6));
 
   if (!user || !pass) {
     throw new Error('Thiếu biến môi trường IUH_USER hoặc IUH_PASS');
@@ -103,14 +216,14 @@ export async function reloginWithPlaywright() {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
   });
   const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  page.setDefaultTimeout(20000);
 
   const diagnostics = [];
 
   try {
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForTimeout(1200);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
+      await page.waitForTimeout(1000);
 
       if ((await page.locator('table.tblDoanvien').count()) > 0) {
         const cookies = await context.cookies();
@@ -119,8 +232,8 @@ export async function reloginWithPlaywright() {
 
       const userInput = page.locator('input[type="text"]:not(#security_code)').first();
       const passInput = page.locator('input[type="password"]').first();
-      const verifyImg = page.locator(`#${VERIFY_TOKEN}`).first();
       const verifyInput = page.locator('#security_code').first();
+      const verifyImg = await findNearestCodeImage(page, verifyInput);
 
       await userInput.fill(user);
       await passInput.fill(pass);
@@ -130,19 +243,29 @@ export async function reloginWithPlaywright() {
 
       let { code: verifyCode, reason } = await readVerifyCodeWithGemini(cleanPng.toString('base64'), {
         lowercase: true,
-        maxLength: 5
+        maxLength: 5,
+        hexOnly: true
       });
+
       if (!verifyCode) {
         const {
           data: { text }
         } = await Tesseract.recognize(cleanPng, 'eng', {
-          tessedit_char_whitelist: '0123456789abcdefghijklmnopqrstuvwxyz'
+          tessedit_char_whitelist: '0123456789abcdef'
         });
-        verifyCode = text.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().trim().slice(0, 5);
+        verifyCode = normalizeHexCode(text, 5);
         reason = `${reason} -> fallback tesseract`;
       }
 
-      console.log(`[relogin] Lần ${attempt}/3 | OCR: "${verifyCode}" (${reason})`);
+      console.log(`[relogin] Lần ${attempt}/${maxAttempts} | OCR: "${verifyCode}" (${reason})`);
+
+      // Nếu OCR không ra đủ 5 ký tự hex hợp lệ thì bỏ qua submit, tải lại ảnh mới ngay
+      if (!verifyCode) {
+        diagnostics.push(`Lần ${attempt} [ocr_invalid, ${reason}]`);
+        await page.waitForTimeout(1200);
+        continue;
+      }
+
       await verifyInput.fill(verifyCode);
 
       const submitBtn = page
@@ -152,7 +275,7 @@ export async function reloginWithPlaywright() {
         .first();
 
       await Promise.all([
-        page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {}),
+        page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {}),
         submitBtn.click()
       ]);
 
@@ -163,16 +286,13 @@ export async function reloginWithPlaywright() {
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 
-      const bodySnippet = (await page.locator('body').innerText().catch(() => ''))
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 140);
-      diagnostics.push(`Lần ${attempt} [code="${verifyCode}", ${reason}]: ${bodySnippet}`);
+      const errMsg = await extractFormError(page);
+      diagnostics.push(`Lần ${attempt} [code="${verifyCode}", ${reason}]: ${errMsg}`);
 
-      await page.waitForTimeout(2500);
+      await page.waitForTimeout(1800);
     }
 
-    throw new Error(`Auto-relogin thất bại sau 3 lần thử. Chi tiết: ${diagnostics.join(' | ')}`);
+    throw new Error(`Auto-relogin thất bại sau ${maxAttempts} lần thử. Chi tiết: ${diagnostics.join(' | ')}`);
   } finally {
     await browser.close();
   }
@@ -180,8 +300,7 @@ export async function reloginWithPlaywright() {
 
 /**
  * Đăng nhập tự động vào cổng sinh viên (sv.iuh.edu.vn) bằng Playwright,
- * tái sử dụng upscaleImageBuffer + readVerifyCodeWithGemini (fallback Tesseract).
- * Trả về chuỗi cookie phiên hợp lệ để dùng gọi GetDanhSachLichTheoTuan.
+ * trả về chuỗi cookie phiên hợp lệ để dùng gọi GetDanhSachLichTheoTuan.
  */
 export async function loginSvWithPlaywright(options = {}) {
   const user = (options.user || process.env.SV_IUH_USER || process.env.IUH_USER || '').trim();
@@ -191,7 +310,7 @@ export async function loginSvWithPlaywright(options = {}) {
     process.env.SV_LOGIN_URL ||
     'https://sv.iuh.edu.vn/sinh-vien-dang-nhap.html'
   ).trim();
-  const maxAttempts = Math.min(3, Math.max(1, Number(options.maxAttempts) || 3));
+  const maxAttempts = Math.min(6, Math.max(1, Number(options.maxAttempts) || 5));
 
   if (!user || !pass) {
     throw new Error('Thiếu biến môi trường tài khoản sinh viên (SV_IUH_USER / IUH_USER hoặc SV_IUH_PASS / IUH_PASS)');
@@ -205,13 +324,13 @@ export async function loginSvWithPlaywright(options = {}) {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
   });
   const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  page.setDefaultTimeout(20000);
 
   const diagnostics = [];
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
       await page.waitForTimeout(1000);
 
       // Nếu phiên đã đăng nhập sẵn (không còn form #form-login)
@@ -223,10 +342,8 @@ export async function loginSvWithPlaywright(options = {}) {
       const formLogin = page.locator('#form-login').first();
       const userInput = formLogin.locator('#UserName').first();
       const passInput = formLogin.locator('#Password').first();
-      const verifyImg = formLogin
-        .locator(`.box-${VERIFY_TOKEN} #new${VERIFY_TOKEN}, #new${VERIFY_TOKEN}`)
-        .first();
-      const verifyInput = formLogin.locator(`#${VERIFY_TOKEN_CAP}`).first();
+      const verifyInput = formLogin.locator('input[type="text"]:not(#UserName)').first();
+      const verifyImg = await findNearestCodeImage(page, verifyInput);
       const submitBtn = formLogin
         .locator('input[type="submit"], button[type="submit"], input[value*="Đăng nhập" i]')
         .first();
@@ -234,15 +351,16 @@ export async function loginSvWithPlaywright(options = {}) {
       await userInput.fill(user);
       await passInput.fill(pass);
 
-      await verifyImg.waitFor({ state: 'visible', timeout: 10000 });
       const rawPng = await verifyImg.screenshot({ scale: 'device' });
       const cleanPng = await upscaleImageBuffer(page, rawPng);
 
       // Ảnh mã xác nhận của sv.iuh.edu.vn có cả chữ hoa/thường và số nên giữ nguyên case
       let { code: verifyCode, reason } = await readVerifyCodeWithGemini(cleanPng.toString('base64'), {
         lowercase: false,
-        maxLength: 5
+        maxLength: 5,
+        hexOnly: false
       });
+
       if (!verifyCode) {
         const {
           data: { text }
@@ -254,16 +372,22 @@ export async function loginSvWithPlaywright(options = {}) {
       }
 
       console.log(`[sv-login] Lần ${attempt}/${maxAttempts} | OCR: "${verifyCode}" (${reason})`);
+
+      if (verifyCode.length < 4) {
+        diagnostics.push(`Lần ${attempt} [ocr_short="${verifyCode}", ${reason}]`);
+        await page.waitForTimeout(1200);
+        continue;
+      }
+
       await verifyInput.fill(verifyCode);
 
       await Promise.all([
-        page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {}),
+        page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {}),
         submitBtn.click()
       ]);
 
       await page.waitForTimeout(1200);
 
-      // Kiểm tra thoát khỏi trang đăng nhập và form #form-login không còn xuất hiện
       const currentUrl = page.url();
       const stillOnLogin =
         currentUrl.includes('sinh-vien-dang-nhap') && (await page.locator('#form-login').count()) > 0;
@@ -273,13 +397,10 @@ export async function loginSvWithPlaywright(options = {}) {
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 
-      const flashText = (await page.locator('#flash-messages').innerText().catch(() => ''))
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 140);
-      diagnostics.push(`Lần ${attempt} [code="${verifyCode}", ${reason}]: ${flashText || 'vẫn ở trang đăng nhập'}`);
+      const errMsg = await extractFormError(page);
+      diagnostics.push(`Lần ${attempt} [code="${verifyCode}", ${reason}]: ${errMsg}`);
 
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(1800);
     }
 
     throw new Error(`Đăng nhập sv.iuh.edu.vn thất bại sau ${maxAttempts} lần thử. Chi tiết: ${diagnostics.join(' | ')}`);

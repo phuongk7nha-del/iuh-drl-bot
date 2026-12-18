@@ -15,6 +15,7 @@ import {
   isNotifyWindowVn,
   canSendCooldownAlert,
   shouldAutoRegisterEvent,
+  mergeSetCookieHeaders,
   ALERT_COOLDOWN_MS,
 } from "./watcher.mjs";
 import {
@@ -548,5 +549,29 @@ assert.strictEqual(shouldAutoRegisterEvent(busyFri, { auto_register_enabled: tru
 assert.strictEqual(shouldAutoRegisterEvent(closedFri, { auto_register_enabled: true, auto_register_days: [6] }), false);
 assert.strictEqual(shouldAutoRegisterEvent(freeFri, { auto_register_enabled: true, auto_register_days: [2, 4] }), false);
 assert.strictEqual(shouldAutoRegisterEvent(freeFri, { auto_register_enabled: true, auto_register_days: [6, 8] }), true);
+
+// 17. Set-Cookie merge for fast-path session refresh
+assert.strictEqual(
+  mergeSetCookieHeaders("PHPSESSID=old123; theme=light", [
+    "PHPSESSID=new456; Path=/; HttpOnly; Secure",
+  ]),
+  "PHPSESSID=new456; theme=light"
+);
+assert.strictEqual(
+  mergeSetCookieHeaders("PHPSESSID=abc", [
+    "token=a=b==; Path=/; SameSite=Lax",
+    "uid=42; Path=/",
+  ]),
+  "PHPSESSID=abc; token=a=b==; uid=42"
+);
+assert.strictEqual(mergeSetCookieHeaders("PHPSESSID=abc", []), "PHPSESSID=abc");
+assert.strictEqual(mergeSetCookieHeaders("PHPSESSID=abc", null), "PHPSESSID=abc");
+assert.strictEqual(
+  mergeSetCookieHeaders("PHPSESSID=abc; temp=1; gone=2", [
+    "temp=deleted; Path=/",
+    "gone=x; Max-Age=0; Path=/",
+  ]),
+  "PHPSESSID=abc"
+);
 
 console.log("All checks passed!");

@@ -183,6 +183,38 @@ function saveCookieToCache(cookieValue) {
   writeFileSync(SESSION_COOKIE_FILE, `${cleaned}\n`, "utf8");
 }
 
+export function mergeSetCookieHeaders(currentCookie, setCookieHeaders) {
+  const jar = new Map();
+  for (const part of String(currentCookie || "").split(";")) {
+    const trimmed = part.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx > 0) {
+      jar.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
+    }
+  }
+
+  const headers = Array.isArray(setCookieHeaders)
+    ? setCookieHeaders
+    : setCookieHeaders
+      ? [setCookieHeaders]
+      : [];
+
+  for (const rawHeader of headers) {
+    const pair = String(rawHeader || "").split(";")[0].trim();
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = pair.slice(0, eqIdx).trim();
+    const value = pair.slice(eqIdx + 1).trim();
+    if (!value || value.toLowerCase() === "deleted" || /\bmax-age\s*=\s*0\b/i.test(String(rawHeader))) {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
+  }
+
+  return Array.from(jar.entries(), ([k, v]) => `${k}=${v}`).join("; ");
+}
+
 export function parseSlotCounts(title, tds) {
   const inTitle = title.match(/\((\d+)\s*\/\s*(\d+)\)/);
   if (inTitle) {
@@ -464,7 +496,13 @@ async function fetchEventsHtml(targetUrl, cookie) {
   if (!res.ok) {
     throw new Error(`Fetch IUH HTTP ${res.status}`);
   }
-  return res.text();
+  const setCookies =
+    typeof res.headers?.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : res.headers?.get?.("set-cookie")
+        ? [res.headers.get("set-cookie")]
+        : [];
+  return { html: await res.text(), setCookies };
 }
 
 async function pollOnce({
@@ -479,7 +517,7 @@ async function pollOnce({
   statePath,
   forceReport,
 }) {
-  let html = await fetchEventsHtml(targetUrl, session.cookie);
+  let { html, setCookies } = await fetchEventsHtml(targetUrl, session.cookie);
   let parsed = extractAllEvents(html, schedule);
 
   if (!parsed.hasTable && !session.reloginAttemptedThisRun) {
@@ -496,12 +534,21 @@ async function pollOnce({
         if (freshCookie) {
           session.cookie = freshCookie.trim();
           saveCookieToCache(session.cookie);
-          html = await fetchEventsHtml(targetUrl, session.cookie);
+          ({ html, setCookies } = await fetchEventsHtml(targetUrl, session.cookie));
           parsed = extractAllEvents(html, schedule);
         }
       } catch (err) {
         console.error("[relogin] Tự động đăng nhập lại thất bại:", err.message);
       }
+    }
+  }
+
+  if (parsed.hasTable && setCookies.length > 0) {
+    const mergedCookie = mergeSetCookieHeaders(session.cookie, setCookies);
+    if (mergedCookie && mergedCookie !== session.cookie) {
+      session.cookie = mergedCookie;
+      saveCookieToCache(session.cookie);
+      console.log("[watcher] Đã cập nhật Set-Cookie mới vào .session-cache.");
     }
   }
 
