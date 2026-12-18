@@ -105,7 +105,13 @@ async function readVerifyCodeWithGemini(
   if (!apiKey) return { code: '', reason: 'no_api_key' };
 
   // Ưu tiên model Flash đầy đủ trước để giảm lỗi nhầm 0/o, 2/z; chỉ fallback sang lite khi gặp lỗi/quota
-  const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.5-flash-lite'];
+  const models = [
+    'gemini-3.7-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-2.5-flash',
+    'gemini-3.5-flash-lite'
+  ];
   let lastError = 'unknown';
 
   const promptText = hexOnly
@@ -226,7 +232,7 @@ export async function reloginWithPlaywright(options = {}) {
       await page.waitForTimeout(1000);
 
       if ((await page.locator('table.tblDoanvien').count()) > 0) {
-        const cookies = await context.cookies();
+        const cookies = await context.cookies(targetUrl);
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 
@@ -282,7 +288,7 @@ export async function reloginWithPlaywright(options = {}) {
       await page.waitForTimeout(1200);
 
       if ((await page.locator('table.tblDoanvien').count()) > 0) {
-        const cookies = await context.cookies();
+        const cookies = await context.cookies(targetUrl);
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 
@@ -333,9 +339,10 @@ export async function loginSvWithPlaywright(options = {}) {
       await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
       await page.waitForTimeout(1000);
 
-      // Nếu phiên đã đăng nhập sẵn (không còn form #form-login)
-      if ((await page.locator('#form-login').count()) === 0) {
-        const cookies = await context.cookies();
+      // Nếu phiên đã đăng nhập sẵn (không còn form #form-login và không ở trang đăng nhập)
+      const initialUrl = page.url().toLowerCase();
+      if (!initialUrl.includes('dang-nhap') && (await page.locator('#form-login').count()) === 0) {
+        const cookies = await context.cookies('https://sv.iuh.edu.vn');
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 
@@ -388,12 +395,24 @@ export async function loginSvWithPlaywright(options = {}) {
 
       await page.waitForTimeout(1200);
 
-      const currentUrl = page.url();
-      const stillOnLogin =
-        currentUrl.includes('sinh-vien-dang-nhap') && (await page.locator('#form-login').count()) > 0;
+      // Xác thực chắc chắn đã đăng nhập thành công bằng cách mở thẳng trang lịch tuần
+      await page
+        .goto('https://sv.iuh.edu.vn/lich-theo-tuan.html', {
+          waitUntil: 'domcontentloaded',
+          timeout: 25000
+        })
+        .catch(() => {});
+      await page.waitForTimeout(1000);
 
-      if (!stillOnLogin) {
-        const cookies = await context.cookies();
+      const finalUrl = page.url().toLowerCase();
+      const hasLoginForm = (await page.locator('#form-login').count()) > 0;
+      const isAuthenticated =
+        !finalUrl.includes('sinh-vien-dang-nhap') &&
+        !finalUrl.includes('dang-nhap') &&
+        !hasLoginForm;
+
+      if (isAuthenticated) {
+        const cookies = await context.cookies('https://sv.iuh.edu.vn');
         return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       }
 

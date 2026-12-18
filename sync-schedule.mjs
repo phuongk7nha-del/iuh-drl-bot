@@ -287,7 +287,14 @@ async function fetchWeekHtml(dateStr, cookie) {
   if (!res.ok) {
     throw new Error(`Fetch sv.iuh.edu.vn HTTP ${res.status}`);
   }
-  return res.text();
+  const html = await res.text();
+  return {
+    html,
+    status: res.status,
+    location: res.headers.get("location") || (res.redirected ? res.url : ""),
+    contentType: res.headers.get("content-type") || "",
+    snippet: html.replace(/\s+/g, " ").trim().slice(0, 120),
+  };
 }
 
 function readBufferMinutes() {
@@ -353,11 +360,22 @@ export async function collectScheduleWeeks({
   for (let w = 0; w < weeks && cursorDate; w++) {
     visitedWeeks.push(cursorDate);
     const bounds = getWeekBoundsFromVnDate(cursorDate);
-    const html = await fetchWeek(cursorDate);
+    const fetched = await fetchWeek(cursorDate);
+    const html = typeof fetched === "string" ? fetched : String(fetched?.html || "");
     if (isLoginPageHtml(html)) {
+      const failedDiag = {
+        status: typeof fetched === "object" && fetched ? (fetched.status ?? null) : null,
+        location: typeof fetched === "object" && fetched ? (fetched.location || "") : "",
+        contentType: typeof fetched === "object" && fetched ? (fetched.contentType || "") : "",
+        snippet:
+          typeof fetched === "object" && fetched && typeof fetched.snippet === "string"
+            ? fetched.snippet
+            : html.replace(/\s+/g, " ").trim().slice(0, 120),
+      };
       return {
         sessionExpired: true,
         failedWeek: cursorDate,
+        failedDiag,
         items,
         visitedWeeks,
         schedulesByWeek,
@@ -465,6 +483,10 @@ export async function syncSchedule() {
   }
 
   if (result.sessionExpired) {
+    const d = result.failedDiag || {};
+    console.error(
+      `[sync-schedule] Chẩn đoán GetDanhSachLichTheoTuan (tuần ${result.failedWeek}): status=${d.status ?? "n/a"}, location=${d.location || "none"}, content-type=${d.contentType || "none"}, body="${d.snippet || ""}"`
+    );
     throw new Error(`Phiên sv.iuh.edu.vn vẫn hết hạn tại tuần ${result.failedWeek} sau khi đăng nhập lại`);
   }
 
