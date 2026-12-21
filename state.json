@@ -7,5 +7,9 @@
   "sessionExpiredAlerted": false,
   "lastSessionAlertAt": null,
   "lastSyncAlertAt": null,
-  "lastSupabaseAlertAt": null
+  "lastSupabaseAlertAt": null,
+  "consecutiveFailures": 1,
+  "reloginFailures": 0,
+  "cooldownUntil": null,
+  "cooldownReason": null
 }
