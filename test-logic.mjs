@@ -13,6 +13,13 @@ import {
   loadScheduleWithMeta,
   isDaytimeVn,
   isNotifyWindowVn,
+  isQuietHoursVn,
+  parseRetryAfterMs,
+  isFatalAuthMessage,
+  isCooldownActive,
+  applyWatcherBreaker,
+  shouldSkipInitialFetch,
+  buildWatcherRequestHeaders,
   canSendCooldownAlert,
   shouldAutoRegisterEvent,
   mergeSetCookieHeaders,
@@ -21,10 +28,13 @@ import {
 } from "./watcher.mjs";
 import {
   buildWeekRequest,
+  fetchWeekHtml,
   parseWeeklyScheduleHtml,
   shouldSyncSchedule,
   collectScheduleWeeks,
   isLoginPageHtml,
+  applySvBreaker,
+  loadInitialSvCookie,
 } from "./sync-schedule.mjs";
 import { hashSnapshotContent, shouldUpsertSnapshot } from "./supabase-sync.mjs";
 import { parseServiceAccount, classifyFcmError, sendFcmToTokens, buildFcmEventPushPayload } from "./fcm.mjs";
@@ -409,6 +419,7 @@ const week3Html = fixtureWeekHtml
 const seqRes = await collectScheduleWeeks({
   startDate: "14/12/2026",
   weeks: 3,
+  sleepFn: async () => {},
   fetchWeek: async (d) => {
     if (d === "14/12/2026") return week1Html;
     if (d === "21/12/2026") return "<div>Chưa có lịch</div>";
@@ -434,6 +445,7 @@ const missingWeek1Res = await collectScheduleWeeks({
   startDate: "14/12/2026",
   weeks: 2,
   currentWeekIndex: 0,
+  sleepFn: async () => {},
   fetchWeek: async (d) => (d === "14/12/2026" ? "<div>Chưa có lịch</div>" : week3Html),
 });
 assert.strictEqual(missingWeek1Res.fetchedWeeks, 1);
@@ -443,6 +455,7 @@ const offsetWeek1Res = await collectScheduleWeeks({
   startDate: "07/12/2026",
   weeks: 2,
   currentWeekIndex: 1,
+  sleepFn: async () => {},
   fetchWeek: async (d) => (d === "07/12/2026" ? "<div>Chưa có lịch</div>" : week1Html),
 });
 assert.strictEqual(offsetWeek1Res.fetchedWeeks, 1);
@@ -452,6 +465,7 @@ assert.strictEqual(isLoginPageHtml(mockLoginHtml), true);
 const expiredRes = await collectScheduleWeeks({
   startDate: "14/12/2026",
   weeks: 3,
+  sleepFn: async () => {},
   fetchWeek: async () => mockLoginHtml,
 });
 assert.strictEqual(expiredRes.sessionExpired, true);
@@ -612,5 +626,141 @@ const sbPartial = resolveScheduleFromBotState(
 );
 assert.strictEqual(sbPartial.scheduleSource, "dynamic_partial");
 assert.ok(sbPartial.scheduleWarning);
+
+// 19. Quiet Hours (00:00 - 06:29 VN)
+assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T16:59:00Z")), false); // 23:59 VN
+assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T17:00:00Z")), true);  // 00:00 VN
+assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T23:29:00Z")), true);  // 06:29 VN
+assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T23:30:00Z")), false); // 06:30 VN
+assert.strictEqual(isQuietHoursVn(new Date("2026-12-01T00:00:00Z")), false); // 07:00 VN
+
+// 20. Circuit Breaker: watcher (429 / 403 / fatal_auth / relogin backoff / transient / reset) & Retry-After
+const brNow = Date.parse("2026-12-20T03:00:00Z");
+assert.strictEqual(parseRetryAfterMs("120", brNow), 120_000);
+assert.strictEqual(parseRetryAfterMs("18000", brNow), 18_000_000); // 5h > 4h
+assert.strictEqual(parseRetryAfterMs("bad", brNow), 0);
+assert.strictEqual(isFatalAuthMessage("Tài khoản đã bị khóa tạm thời"), true);
+assert.strictEqual(isFatalAuthMessage("Network timeout"), false);
+
+const wState = { consecutiveFailures: 0, reloginFailures: 0, cooldownUntil: null, cooldownReason: null };
+const r429Default = applyWatcherBreaker({ ...wState }, { kind: "429", retryAfterMs: 60_000, nowMs: brNow });
+assert.strictEqual(r429Default.cooldownMs, 4 * 3600_000);
+assert.strictEqual(isCooldownActive(r429Default.state, brNow + 1000).active, true);
+
+const r429Large = applyWatcherBreaker({ ...wState }, { kind: "429", retryAfterMs: 5 * 3600_000, nowMs: brNow });
+assert.strictEqual(r429Large.cooldownMs, 5 * 3600_000);
+
+const r403 = applyWatcherBreaker({ ...wState }, { kind: "403", reason: "HTTP 403", nowMs: brNow });
+assert.strictEqual(r403.cooldownMs, 6 * 3600_000);
+
+const rFatal = applyWatcherBreaker({ ...wState }, { kind: "fatal_auth", reason: "locked", nowMs: brNow });
+assert.strictEqual(rFatal.cooldownMs, 6 * 3600_000);
+
+const relogState = { ...wState };
+const relog1 = applyWatcherBreaker(relogState, { kind: "relogin_failed", nowMs: brNow });
+assert.strictEqual(relog1.cooldownMs, 30 * 60_000);
+const relog2 = applyWatcherBreaker(relogState, { kind: "relogin_failed", nowMs: brNow });
+assert.strictEqual(relog2.cooldownMs, 2 * 3600_000);
+
+const transState = { ...wState };
+assert.strictEqual(applyWatcherBreaker(transState, { kind: "transient", nowMs: brNow }).tripped, false);
+assert.strictEqual(applyWatcherBreaker(transState, { kind: "transient", nowMs: brNow }).tripped, false);
+const trans3 = applyWatcherBreaker(transState, { kind: "transient", nowMs: brNow });
+assert.strictEqual(trans3.tripped, true);
+assert.strictEqual(trans3.cooldownMs, 2 * 3600_000);
+
+applyWatcherBreaker(transState, { kind: "reset" });
+assert.strictEqual(transState.consecutiveFailures, 0);
+assert.strictEqual(transState.cooldownUntil, null);
+assert.strictEqual(isCooldownActive(transState, brNow).active, false);
+
+// 21. Circuit Breaker: sync-schedule (403/fatal/relogin 6h, 429 4h, 2x transient 2h, reset)
+const svState = { consecutiveFailures: 0, cooldownUntil: null, cooldownReason: null };
+assert.strictEqual(applySvBreaker({ ...svState }, { kind: "403", nowMs: brNow }).cooldownMs, 6 * 3600_000);
+assert.strictEqual(applySvBreaker({ ...svState }, { kind: "relogin_failed", nowMs: brNow }).cooldownMs, 6 * 3600_000);
+assert.strictEqual(applySvBreaker({ ...svState }, { kind: "429", nowMs: brNow }).cooldownMs, 4 * 3600_000);
+const svTrans = { ...svState };
+assert.strictEqual(applySvBreaker(svTrans, { kind: "transient", nowMs: brNow }).tripped, false);
+assert.strictEqual(applySvBreaker(svTrans, { kind: "transient", nowMs: brNow }).cooldownMs, 2 * 3600_000);
+applySvBreaker(svTrans, { kind: "reset" });
+assert.strictEqual(svTrans.consecutiveFailures, 0);
+assert.strictEqual(svTrans.cooldownUntil, null);
+
+// 22. Inter-week jitter (2500-5000ms) & 302 manual redirect + Set-Cookie callback
+const sleepCalls = [];
+const jitterRes = await collectScheduleWeeks({
+  startDate: "14/12/2026",
+  weeks: 4,
+  sleepFn: async (ms) => {
+    sleepCalls.push(ms);
+  },
+  fetchWeek: async () => week1Html,
+});
+assert.strictEqual(jitterRes.fetchedWeeks, 4);
+assert.strictEqual(sleepCalls.length, 3);
+for (const ms of sleepCalls) {
+  assert.ok(ms >= 2500 && ms <= 5000, `Expected jitter in [2500, 5000], got ${ms}`);
+}
+
+let capturedRedirectOpt = "";
+const redirFetch = await fetchWeekHtml("14/12/2026", "ASP.NET_SessionId=old", {
+  fetchImpl: async (_url, init) => {
+    capturedRedirectOpt = init.redirect;
+    return new Response(null, {
+      status: 302,
+      headers: { location: "/sinh-vien-dang-nhap.html", "set-cookie": "ASP.NET_SessionId=new1; Path=/" },
+    });
+  },
+});
+assert.strictEqual(capturedRedirectOpt, "manual");
+assert.strictEqual(redirFetch.redirectedToLogin, true);
+assert.strictEqual(redirFetch.status, 302);
+assert.ok(redirFetch.setCookies.length >= 1);
+
+const capturedCookies = [];
+const redirCollect = await collectScheduleWeeks({
+  startDate: "14/12/2026",
+  weeks: 4,
+  sleepFn: async () => {},
+  onSetCookies: (sc) => capturedCookies.push(...sc),
+  fetchWeek: async () => redirFetch,
+});
+assert.strictEqual(redirCollect.sessionExpired, true);
+assert.strictEqual(redirCollect.visitedWeeks.length, 1);
+assert.ok(capturedCookies.length >= 1);
+
+// 23. Standardized Chrome/131 + Sec-Fetch-* headers & cookie precedence & FORCE_RELOGIN
+assert.ok(reqSpec.options.headers["User-Agent"].includes("Chrome/131.0.0.0"));
+assert.strictEqual(reqSpec.options.headers["Sec-Fetch-Dest"], "empty");
+assert.strictEqual(reqSpec.options.headers["Sec-Fetch-Mode"], "cors");
+assert.strictEqual(reqSpec.options.headers["Sec-Fetch-Site"], "same-origin");
+
+const watcherHdrs = buildWatcherRequestHeaders("https://doantn.iuh.edu.vn/custom", "PHPSESSID=abc");
+assert.ok(watcherHdrs["User-Agent"].includes("Chrome/131.0.0.0"));
+assert.strictEqual(watcherHdrs.Referer, "https://doantn.iuh.edu.vn/custom");
+assert.strictEqual(watcherHdrs["Sec-Fetch-Dest"], "document");
+assert.strictEqual(watcherHdrs["Sec-Fetch-Mode"], "navigate");
+assert.strictEqual(watcherHdrs["Sec-Fetch-Site"], "same-origin");
+assert.strictEqual(watcherHdrs["Upgrade-Insecure-Requests"], "1");
+
+const tmpCookieDir = mkdtempSync(path.join(os.tmpdir(), "iuh-sv-cookie-"));
+try {
+  const cookiePath = path.join(tmpCookieDir, "sv-cookie.txt");
+  writeFileSync(cookiePath, "ASP.NET_SessionId=from-cache\n");
+  assert.strictEqual(
+    loadInitialSvCookie({ env: { SV_IUH_COOKIE: "ASP.NET_SessionId=from-env" }, cookieFile: cookiePath }),
+    "ASP.NET_SessionId=from-cache"
+  );
+  assert.strictEqual(
+    loadInitialSvCookie({ env: { SV_IUH_COOKIE: "ASP.NET_SessionId=from-env" }, cookieFile: path.join(tmpCookieDir, "none.txt") }),
+    "ASP.NET_SessionId=from-env"
+  );
+} finally {
+  rmSync(tmpCookieDir, { recursive: true, force: true });
+}
+
+assert.strictEqual(shouldSkipInitialFetch({ forceRelogin: true, skipPlaywright: false, hasCredentials: true }), true);
+assert.strictEqual(shouldSkipInitialFetch({ forceRelogin: true, skipPlaywright: true, hasCredentials: true }), false);
+assert.strictEqual(shouldSkipInitialFetch({ forceRelogin: false, skipPlaywright: false, hasCredentials: true }), false);
 
 console.log("All checks passed!");

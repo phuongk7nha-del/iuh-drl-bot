@@ -2,9 +2,9 @@ name: Sync IUH Student Schedule
 
 on:
   schedule:
-    # Twice daily: 05:30 and 12:30 GMT+7 (22:30 and 05:30 UTC)
-    - cron: "30 22 * * *"
-    - cron: "30 5 * * *"
+    # Twice daily: 07:15 and 12:45 GMT+7 (00:15 and 05:45 UTC)
+    - cron: "15 0 * * *"
+    - cron: "45 5 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,12 +28,12 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Restore & save schedule cache
-        uses: actions/cache@v4
+      - name: Restore schedule & session cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             dynamic-schedule.json
-            .session-cache/sv-cookie.txt
+            .session-cache/
           key: sv-schedule-cache-${{ github.run_id }}
           restore-keys: sv-schedule-cache-
 
@@ -81,4 +81,14 @@ jobs:
           SYNC_INTERVAL_HOURS: "6"
           SYNC_WEEKS: "4"
           FORCE_SYNC_SCHEDULE: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          FORCE_RELOGIN: "true"
         run: node ./sync-schedule.mjs
+
+      - name: Save schedule & session cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dynamic-schedule.json
+            .session-cache/
+          key: sv-schedule-cache-${{ github.run_id }}

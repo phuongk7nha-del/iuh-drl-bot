@@ -53,11 +53,8 @@ async function tryAutoRegisterEvent(event, { cookie, targetUrl, fetchImpl = fetc
     const resolvedUrl = new URL(href, targetUrl).toString();
     const res = await fetchImpl(resolvedUrl, {
       method: "GET",
-      headers: {
-        Cookie: cookie,
-        "User-Agent": BROWSER_UA,
-        Referer: targetUrl,
-      },
+      headers: buildWatcherRequestHeaders(targetUrl, cookie),
+      signal: AbortSignal.timeout(20000),
     });
     if (!res.ok) {
       return { ok: false, reason: `HTTP ${res.status}` };
@@ -89,6 +86,107 @@ export function isDaytimeVn(now = new Date()) {
 export function isNotifyWindowVn(now = new Date()) {
   const vnHour = (now.getUTCHours() + 7) % 24;
   return vnHour >= 7 || vnHour < 1;
+}
+
+export function isQuietHoursVn(now = new Date()) {
+  const vnMinutes = ((now.getUTCHours() + 7) % 24) * 60 + now.getUTCMinutes();
+  return vnMinutes < 6 * 60 + 30;
+}
+
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  const raw = String(headerValue || "").trim();
+  if (!raw) return 0;
+  if (/^\d+$/.test(raw)) {
+    const secs = Number(raw);
+    return secs > 0 ? secs * 1000 : 0;
+  }
+  const targetMs = Date.parse(raw);
+  if (!Number.isFinite(targetMs)) return 0;
+  return Math.max(0, targetMs - nowMs);
+}
+
+export function isFatalAuthMessage(msg) {
+  const normalized = String(msg || "").toLowerCase();
+  const keywords = [
+    "bị khóa",
+    "tạm khóa",
+    "đã khóa",
+    "quá số lần",
+    "sai mật khẩu",
+    "mật khẩu không đúng",
+    "không đúng mật khẩu",
+    "tài khoản không tồn tại",
+    "too many requests",
+    "429",
+    "khẩn cấp",
+  ];
+  return keywords.some((kw) => normalized.includes(kw));
+}
+
+export function isCooldownActive(state, nowMs = Date.now()) {
+  const until = state?.cooldownUntil || null;
+  if (!until) return { active: false, remainingMs: 0, until: null, reason: state?.cooldownReason || null };
+  const untilMs = Date.parse(until);
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
+    return { active: false, remainingMs: 0, until: null, reason: state?.cooldownReason || null };
+  }
+  return {
+    active: true,
+    remainingMs: untilMs - nowMs,
+    until,
+    reason: state?.cooldownReason || null,
+  };
+}
+
+export function applyWatcherBreaker(state, { kind, retryAfterMs = 0, reason = "", nowMs = Date.now() }) {
+  if (kind === "reset") {
+    state.consecutiveFailures = 0;
+    state.reloginFailures = 0;
+    state.cooldownUntil = null;
+    state.cooldownReason = null;
+    return { tripped: false, cooldownMs: 0, state };
+  }
+
+  let cooldownMs = 0;
+  if (kind === "429") {
+    state.consecutiveFailures = (Number(state.consecutiveFailures) || 0) + 1;
+    cooldownMs = Math.max(4 * 3600_000, Number(retryAfterMs) || 0);
+  } else if (kind === "403" || kind === "fatal_auth") {
+    state.consecutiveFailures = (Number(state.consecutiveFailures) || 0) + 1;
+    cooldownMs = 6 * 3600_000;
+  } else if (kind === "relogin_failed") {
+    state.reloginFailures = (Number(state.reloginFailures) || 0) + 1;
+    cooldownMs = state.reloginFailures === 1 ? 30 * 60_000 : 2 * 3600_000;
+  } else {
+    state.consecutiveFailures = (Number(state.consecutiveFailures) || 0) + 1;
+    if (state.consecutiveFailures >= 3) {
+      cooldownMs = 2 * 3600_000;
+    }
+  }
+
+  if (cooldownMs > 0) {
+    state.cooldownUntil = new Date(nowMs + cooldownMs).toISOString();
+    state.cooldownReason = reason || kind;
+  }
+  return { tripped: cooldownMs > 0, cooldownMs, state };
+}
+
+export function shouldSkipInitialFetch({ forceRelogin, skipPlaywright, hasCredentials }) {
+  return Boolean(forceRelogin && !skipPlaywright && hasCredentials);
+}
+
+export function buildWatcherRequestHeaders(targetUrl, cookie) {
+  return {
+    Cookie: cookie,
+    "User-Agent": BROWSER_UA,
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "vi-VN,vi;q=0.9",
+    Referer: targetUrl,
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Upgrade-Insecure-Requests": "1",
+  };
 }
 
 // Load pure parser/schedule functions from content.js (classic MV3 script) without duplicating logic
@@ -395,6 +493,7 @@ async function sendDiscord(webhookUrl, payload) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) {
     throw new Error(`Discord Webhook HTTP ${res.status}`);
@@ -410,6 +509,10 @@ function saveState(statePath, state) {
     lastSessionAlertAt: state.lastSessionAlertAt || null,
     lastSyncAlertAt: state.lastSyncAlertAt || null,
     lastSupabaseAlertAt: state.lastSupabaseAlertAt || null,
+    consecutiveFailures: Number(state.consecutiveFailures) || 0,
+    reloginFailures: Number(state.reloginFailures) || 0,
+    cooldownUntil: state.cooldownUntil || null,
+    cooldownReason: state.cooldownReason || null,
   };
   writeFileSync(statePath, `${JSON.stringify(safeState, null, 2)}\n`, "utf8");
 }
@@ -525,16 +628,14 @@ function sleep(ms) {
 
 async function fetchEventsHtml(targetUrl, cookie) {
   const res = await fetch(targetUrl, {
-    headers: {
-      Cookie: cookie,
-      "User-Agent": BROWSER_UA,
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "vi-VN,vi;q=0.9",
-      Referer: DEFAULT_TARGET_URL,
-    },
+    headers: buildWatcherRequestHeaders(targetUrl, cookie),
+    signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) {
-    throw new Error(`Fetch IUH HTTP ${res.status}`);
+    const err = new Error(`Fetch IUH HTTP ${res.status}`);
+    err.status = res.status;
+    err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+    throw err;
   }
   const setCookies =
     typeof res.headers?.getSetCookie === "function"
@@ -556,14 +657,48 @@ async function pollOnce({
   state,
   statePath,
   forceReport,
+  forceRelogin = false,
 }) {
-  let { html, setCookies } = await fetchEventsHtml(targetUrl, session.cookie);
-  let parsed = extractAllEvents(html, schedule);
+  const hasCredentials = Boolean((process.env.IUH_USER || "").trim() && (process.env.IUH_PASS || "").trim());
+  const skipPlaywright = process.env.SKIP_PLAYWRIGHT === "true";
+
+  let html = "";
+  let setCookies = [];
+  let parsed = { hasTable: false, events: [] };
+
+  if (shouldSkipInitialFetch({ forceRelogin, skipPlaywright, hasCredentials }) && !session.reloginAttemptedThisRun) {
+    session.reloginAttemptedThisRun = true;
+    console.log("[watcher] FORCE_RELOGIN=true: bỏ qua fetch cookie cũ, đăng nhập lại bằng Playwright...");
+    try {
+      const freshCookie = await reloginWithPlaywright();
+      if (freshCookie) {
+        session.cookie = freshCookie.trim();
+        saveCookieToCache(session.cookie);
+        ({ html, setCookies } = await fetchEventsHtml(targetUrl, session.cookie));
+        parsed = extractAllEvents(html, schedule);
+      }
+    } catch (err) {
+      console.error("[relogin] Tự động đăng nhập lại thất bại:", err.message);
+      if (isFatalAuthMessage(err.message)) {
+        applyWatcherBreaker(state, { kind: "fatal_auth", reason: err.message });
+        saveState(statePath, state);
+        await sendDiscord(webhookUrl, {
+          content: `🚨 **[IUH ĐRL Watcher] Dừng khẩn cấp (6 giờ)**: ${err.message}`,
+        }).catch(() => {});
+        return { stop: true };
+      }
+      applyWatcherBreaker(state, { kind: "relogin_failed", reason: err.message });
+      saveState(statePath, state);
+      return { stop: true };
+    }
+  } else {
+    ({ html, setCookies } = await fetchEventsHtml(targetUrl, session.cookie));
+    parsed = extractAllEvents(html, schedule);
+  }
 
   if (!parsed.hasTable && !session.reloginAttemptedThisRun) {
-    const hasCredentials = Boolean((process.env.IUH_USER || "").trim() && (process.env.IUH_PASS || "").trim());
     if (hasCredentials) {
-      if (process.env.SKIP_PLAYWRIGHT === "true") {
+      if (skipPlaywright) {
         console.log("[watcher] Phiên hết hạn trên fast-path, thoát mã 42 để chạy Playwright relogin.");
         process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
       }
@@ -579,8 +714,23 @@ async function pollOnce({
         }
       } catch (err) {
         console.error("[relogin] Tự động đăng nhập lại thất bại:", err.message);
+        if (isFatalAuthMessage(err.message)) {
+          applyWatcherBreaker(state, { kind: "fatal_auth", reason: err.message });
+          saveState(statePath, state);
+          await sendDiscord(webhookUrl, {
+            content: `🚨 **[IUH ĐRL Watcher] Dừng khẩn cấp (6 giờ)**: ${err.message}`,
+          }).catch(() => {});
+          return { stop: true };
+        }
+        applyWatcherBreaker(state, { kind: "relogin_failed", reason: err.message });
+        saveState(statePath, state);
       }
     }
+  }
+
+  if (parsed.hasTable && (state.consecutiveFailures || state.reloginFailures || state.cooldownUntil)) {
+    applyWatcherBreaker(state, { kind: "reset" });
+    saveState(statePath, state);
   }
 
   if (parsed.hasTable && setCookies.length > 0) {
@@ -752,11 +902,42 @@ async function main() {
   const targetUrl = (process.env.TARGET_URL || DEFAULT_TARGET_URL).trim();
   const webhookUrl = (process.env.DISCORD_WEBHOOK_URL || "").trim();
   const forceReport = process.env.FORCE_REPORT === "true";
+  const forceRelogin = process.env.FORCE_RELOGIN === "true";
+
+  if (!forceReport && isQuietHoursVn()) {
+    console.log("[watcher] Đang trong Quiet Hours (00:00–06:29 VN), bỏ qua lượt quét.");
+    return;
+  }
+
+  const statePath = path.join(__dirname, "state.json");
+  const rawState = JSON.parse(readFileSync(statePath, "utf8"));
+  const state = {
+    notifiedIds: Array.isArray(rawState.notifiedIds) ? rawState.notifiedIds : [],
+    autoRegisteredIds: Array.isArray(rawState.autoRegisteredIds) ? rawState.autoRegisteredIds : [],
+    sessionExpiredAlerted: Boolean(rawState.sessionExpiredAlerted),
+    lastSessionAlertAt: rawState.lastSessionAlertAt || null,
+    lastSyncAlertAt: rawState.lastSyncAlertAt || null,
+    lastSupabaseAlertAt: rawState.lastSupabaseAlertAt || null,
+    consecutiveFailures: Number(rawState.consecutiveFailures) || 0,
+    reloginFailures: Number(rawState.reloginFailures) || 0,
+    cooldownUntil: rawState.cooldownUntil || null,
+    cooldownReason: rawState.cooldownReason || null,
+  };
+
+  if (!forceReport) {
+    const cd = isCooldownActive(state);
+    if (cd.active) {
+      const mins = Math.ceil(cd.remainingMs / 60000);
+      console.log(`[watcher] Circuit breaker đang nghỉ (${mins} phút nữa, đến ${cd.until}, lý do: ${cd.reason}).`);
+      return;
+    }
+  }
+
   const daytime = isDaytimeVn();
   const singleShot = forceReport || !daytime;
-  const pollDurationMs = singleShot ? 0 : Math.max(0, Number(process.env.POLL_DURATION_MS ?? 270000));
-  const pollIntervalMs = Math.max(1000, Number(process.env.POLL_INTERVAL_MS ?? 35000));
-  const pollJitterMs = Math.max(0, Number(process.env.POLL_JITTER_MS ?? 5000));
+  const pollDurationMs = singleShot ? 0 : Math.max(0, Number(process.env.POLL_DURATION_MS ?? 360000));
+  const pollIntervalMs = Math.max(1000, Number(process.env.POLL_INTERVAL_MS ?? 65000));
+  const pollJitterMs = Math.max(0, Number(process.env.POLL_JITTER_MS ?? 25000));
 
   const skipPlaywright = process.env.SKIP_PLAYWRIGHT === "true";
   const hasCredentials = Boolean((process.env.IUH_USER || "").trim() && (process.env.IUH_PASS || "").trim());
@@ -774,7 +955,6 @@ async function main() {
   }
   if (!webhookUrl) throw new Error("Thiếu biến môi trường DISCORD_WEBHOOK_URL");
 
-  const statePath = path.join(__dirname, "state.json");
   let { schedule, scheduleSource, scheduleWarning } = loadScheduleWithMeta();
   if ((scheduleSource === "fallback_static" || scheduleSource === "fallback_env_json") && isSupabaseConfigured()) {
     const bsRes = await fetchBotState();
@@ -790,19 +970,11 @@ async function main() {
     schedule.buffer_minutes = userConfig.buffer_minutes;
   }
   console.log(`[watcher] Nguồn lịch: ${scheduleSource}${scheduleWarning ? ` — ${scheduleWarning}` : ""}`);
-  const rawState = JSON.parse(readFileSync(statePath, "utf8"));
-  const state = {
-    notifiedIds: Array.isArray(rawState.notifiedIds) ? rawState.notifiedIds : [],
-    autoRegisteredIds: Array.isArray(rawState.autoRegisteredIds) ? rawState.autoRegisteredIds : [],
-    sessionExpiredAlerted: Boolean(rawState.sessionExpiredAlerted),
-    lastSessionAlertAt: rawState.lastSessionAlertAt || null,
-    lastSyncAlertAt: rawState.lastSyncAlertAt || null,
-    lastSupabaseAlertAt: rawState.lastSupabaseAlertAt || null,
-  };
 
   const deadline = Date.now() + pollDurationMs;
   let attempt = 0;
   let anySuccess = false;
+  let breakerTripped = false;
 
   while (true) {
     attempt += 1;
@@ -818,12 +990,28 @@ async function main() {
         state,
         statePath,
         forceReport,
+        forceRelogin,
       });
       anySuccess = true;
       if (stop || singleShot) break;
     } catch (err) {
       console.error(`[watcher] Lần quét #${attempt} lỗi:`, err.message);
-      if (singleShot) break;
+      const kind = err.status === 429 ? "429" : err.status === 403 ? "403" : "transient";
+      const br = applyWatcherBreaker(state, {
+        kind,
+        retryAfterMs: err.retryAfterMs || 0,
+        reason: err.message,
+      });
+      saveState(statePath, state);
+      breakerTripped = br.tripped;
+      if (kind === "403") {
+        await sendDiscord(webhookUrl, {
+          content: `🚨 **[IUH ĐRL Watcher] Bị chặn HTTP 403 — Tạm nghỉ 6 giờ**: ${err.message}`,
+        }).catch(() => {});
+      } else if (br.tripped) {
+        console.warn(`[watcher] Circuit breaker kích hoạt (${kind}): nghỉ đến ${state.cooldownUntil}.`);
+      }
+      break;
     }
 
     const remainingMs = deadline - Date.now();
@@ -832,7 +1020,7 @@ async function main() {
     await sleep(Math.min(pollIntervalMs + jitter, remainingMs));
   }
 
-  if (!anySuccess) {
+  if (!anySuccess && !breakerTripped) {
     process.exit(1);
   }
 }

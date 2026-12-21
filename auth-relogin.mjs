@@ -1,6 +1,27 @@
 import { chromium } from 'playwright';
 import Tesseract from 'tesseract.js';
 
+function randomDelay(minMs, maxMs) {
+  return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
+}
+
+function isFatalAuthError(errMsg) {
+  const normalized = String(errMsg || '').toLowerCase();
+  const fatalKeywords = [
+    'bị khóa',
+    'tạm khóa',
+    'đã khóa',
+    'quá số lần',
+    'sai mật khẩu',
+    'mật khẩu không đúng',
+    'không đúng mật khẩu',
+    'tài khoản không tồn tại',
+    'too many requests',
+    '429'
+  ];
+  return fatalKeywords.some((kw) => normalized.includes(kw));
+}
+
 /**
  * Chuẩn hóa chuỗi mã xác thực dạng hex 5 ký tự (0-9, a-f) cho cổng Đoàn IUH.
  * Trả về chuỗi rỗng nếu không đủ độ dài hoặc chứa ký tự ngoài hệ hex.
@@ -90,7 +111,7 @@ async function findNearestCodeImage(page, inputLocator) {
         if (img.complete && img.naturalWidth > 0) return resolve();
         img.addEventListener('load', resolve, { once: true });
         img.addEventListener('error', resolve, { once: true });
-        setTimeout(resolve, 4000);
+        setTimeout(resolve, 3500);
       })
   );
 
@@ -126,6 +147,7 @@ async function readVerifyCodeWithGemini(
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(15000),
           body: JSON.stringify({
             contents: [
               {
@@ -202,34 +224,43 @@ async function extractFormError(page) {
   return formText ? formText.slice(0, 140) : 'vẫn ở trang đăng nhập';
 }
 
+async function createStealthContext(browser) {
+  return browser.newContext({
+    viewport: { width: 1366, height: 768 },
+    locale: 'vi-VN',
+    timezoneId: 'Asia/Ho_Chi_Minh',
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  });
+}
+
 export async function reloginWithPlaywright(options = {}) {
   const user = (process.env.IUH_USER || '').trim();
   const pass = (process.env.IUH_PASS || '').trim();
   const targetUrl = (
     process.env.TARGET_URL || 'https://doantn.iuh.edu.vn/doanvien.html@211@Tra-cuu'
   ).trim();
-  const maxAttempts = Math.min(8, Math.max(1, Number(options.maxAttempts) || 6));
+  const maxAttempts = Math.min(4, Math.max(1, Number(options.maxAttempts) || 4));
 
   if (!user || !pass) {
     throw new Error('Thiếu biến môi trường IUH_USER hoặc IUH_PASS');
   }
 
   const isHeadless = process.env.DEBUG_BROWSER !== 'true';
-  const browser = await chromium.launch({ headless: isHeadless });
-  const context = await browser.newContext({
-    viewport: { width: 1366, height: 768 },
-    userAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  const browser = await chromium.launch({
+    headless: isHeadless,
+    args: ['--disable-blink-features=AutomationControlled']
   });
+  const context = await createStealthContext(browser);
   const page = await context.newPage();
-  page.setDefaultTimeout(20000);
+  page.setDefaultTimeout(15000);
 
   const diagnostics = [];
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
-      await page.waitForTimeout(1000);
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+      await page.waitForTimeout(randomDelay(600, 1100));
 
       if ((await page.locator('table.tblDoanvien').count()) > 0) {
         const cookies = await context.cookies(targetUrl);
@@ -268,11 +299,12 @@ export async function reloginWithPlaywright(options = {}) {
       // Nếu OCR không ra đủ 5 ký tự hex hợp lệ thì bỏ qua submit, tải lại ảnh mới ngay
       if (!verifyCode) {
         diagnostics.push(`Lần ${attempt} [ocr_invalid, ${reason}]`);
-        await page.waitForTimeout(1200);
+        await page.waitForTimeout(randomDelay(1000, 1800));
         continue;
       }
 
       await verifyInput.fill(verifyCode);
+      await page.waitForTimeout(randomDelay(350, 750));
 
       const submitBtn = page
         .locator(
@@ -281,11 +313,11 @@ export async function reloginWithPlaywright(options = {}) {
         .first();
 
       await Promise.all([
-        page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {}),
+        page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {}),
         submitBtn.click()
       ]);
 
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(randomDelay(900, 1400));
 
       if ((await page.locator('table.tblDoanvien').count()) > 0) {
         const cookies = await context.cookies(targetUrl);
@@ -295,7 +327,11 @@ export async function reloginWithPlaywright(options = {}) {
       const errMsg = await extractFormError(page);
       diagnostics.push(`Lần ${attempt} [code="${verifyCode}", ${reason}]: ${errMsg}`);
 
-      await page.waitForTimeout(1800);
+      if (isFatalAuthError(errMsg)) {
+        throw new Error(`Dừng relogin khẩn cấp để bảo vệ tài khoản: ${errMsg}`);
+      }
+
+      await page.waitForTimeout(randomDelay(1800, 3000));
     }
 
     throw new Error(`Auto-relogin thất bại sau ${maxAttempts} lần thử. Chi tiết: ${diagnostics.join(' | ')}`);
@@ -316,28 +352,28 @@ export async function loginSvWithPlaywright(options = {}) {
     process.env.SV_LOGIN_URL ||
     'https://sv.iuh.edu.vn/sinh-vien-dang-nhap.html'
   ).trim();
-  const maxAttempts = Math.min(6, Math.max(1, Number(options.maxAttempts) || 5));
+  // Giới hạn tối đa 3 lần thử để bảo vệ tài khoản sinh viên khỏi cơ chế tự khóa
+  const maxAttempts = Math.min(3, Math.max(1, Number(options.maxAttempts) || 3));
 
   if (!user || !pass) {
     throw new Error('Thiếu biến môi trường tài khoản sinh viên (SV_IUH_USER / IUH_USER hoặc SV_IUH_PASS / IUH_PASS)');
   }
 
   const isHeadless = process.env.DEBUG_BROWSER !== 'true';
-  const browser = await chromium.launch({ headless: isHeadless });
-  const context = await browser.newContext({
-    viewport: { width: 1366, height: 768 },
-    userAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  const browser = await chromium.launch({
+    headless: isHeadless,
+    args: ['--disable-blink-features=AutomationControlled']
   });
+  const context = await createStealthContext(browser);
   const page = await context.newPage();
-  page.setDefaultTimeout(20000);
+  page.setDefaultTimeout(15000);
 
   const diagnostics = [];
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
-      await page.waitForTimeout(1000);
+      await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+      await page.waitForTimeout(randomDelay(600, 1100));
 
       // Nếu phiên đã đăng nhập sẵn (không còn form #form-login và không ở trang đăng nhập)
       const initialUrl = page.url().toLowerCase();
@@ -382,44 +418,47 @@ export async function loginSvWithPlaywright(options = {}) {
 
       if (verifyCode.length < 4) {
         diagnostics.push(`Lần ${attempt} [ocr_short="${verifyCode}", ${reason}]`);
-        await page.waitForTimeout(1200);
+        await page.waitForTimeout(randomDelay(1000, 1800));
         continue;
       }
 
       await verifyInput.fill(verifyCode);
+      await page.waitForTimeout(randomDelay(350, 750));
 
       await Promise.all([
-        page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {}),
+        page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {}),
         submitBtn.click()
       ]);
 
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(randomDelay(900, 1400));
 
-      // Xác thực chắc chắn đã đăng nhập thành công bằng cách mở thẳng trang lịch tuần
-      await page
-        .goto('https://sv.iuh.edu.vn/lich-theo-tuan.html', {
-          waitUntil: 'domcontentloaded',
-          timeout: 25000
-        })
-        .catch(() => {});
-      await page.waitForTimeout(1000);
+      // Chỉ mở trang lịch tuần để xác thực khi đã thực sự rời khỏi trang đăng nhập
+      const afterSubmitUrl = page.url().toLowerCase();
+      const stillHasForm = (await page.locator('#form-login').count()) > 0;
 
-      const finalUrl = page.url().toLowerCase();
-      const hasLoginForm = (await page.locator('#form-login').count()) > 0;
-      const isAuthenticated =
-        !finalUrl.includes('sinh-vien-dang-nhap') &&
-        !finalUrl.includes('dang-nhap') &&
-        !hasLoginForm;
+      if (!afterSubmitUrl.includes('dang-nhap') && !stillHasForm) {
+        await page
+          .goto('https://sv.iuh.edu.vn/lich-theo-tuan.html', {
+            waitUntil: 'domcontentloaded',
+            timeout: 15000
+          })
+          .catch(() => {});
 
-      if (isAuthenticated) {
-        const cookies = await context.cookies('https://sv.iuh.edu.vn');
-        return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+        const finalUrl = page.url().toLowerCase();
+        if (!finalUrl.includes('dang-nhap') && (await page.locator('#form-login').count()) === 0) {
+          const cookies = await context.cookies('https://sv.iuh.edu.vn');
+          return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+        }
       }
 
       const errMsg = await extractFormError(page);
       diagnostics.push(`Lần ${attempt} [code="${verifyCode}", ${reason}]: ${errMsg}`);
 
-      await page.waitForTimeout(1800);
+      if (isFatalAuthError(errMsg)) {
+        throw new Error(`Dừng đăng nhập sv.iuh.edu.vn khẩn cấp để bảo vệ tài khoản: ${errMsg}`);
+      }
+
+      await page.waitForTimeout(randomDelay(1800, 3200));
     }
 
     throw new Error(`Đăng nhập sv.iuh.edu.vn thất bại sau ${maxAttempts} lần thử. Chi tiết: ${diagnostics.join(' | ')}`);

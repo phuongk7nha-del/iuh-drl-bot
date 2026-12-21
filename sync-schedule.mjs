@@ -4,18 +4,27 @@ import { fileURLToPath } from "node:url";
 import * as cheerio from "cheerio";
 import { loginSvWithPlaywright } from "./auth-relogin.mjs";
 import { isSupabaseConfigured, fetchBotState, upsertBotState } from "./supabase-sync.mjs";
+import {
+  mergeSetCookieHeaders,
+  isQuietHoursVn,
+  parseRetryAfterMs,
+  isFatalAuthMessage,
+  isCooldownActive,
+} from "./watcher.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SV_ORIGIN = "https://sv.iuh.edu.vn";
 const SCHEDULE_ENDPOINT = `${SV_ORIGIN}/SinhVien/GetDanhSachLichTheoTuan`;
 const SESSION_CACHE_DIR = path.join(__dirname, ".session-cache");
 const SV_COOKIE_FILE = path.join(SESSION_CACHE_DIR, "sv-cookie.txt");
+const SV_BREAKER_FILE = path.join(SESSION_CACHE_DIR, "sv-breaker.json");
 const DYNAMIC_SCHEDULE_PATH = path.join(__dirname, "dynamic-schedule.json");
 const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
 const BROWSER_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 export const NEED_PLAYWRIGHT_EXIT_CODE = 42;
+export { isQuietHoursVn };
 
 const PERIOD_TIMES = {
   1: ["06:30", "07:20"],
@@ -242,13 +251,12 @@ export function parseWeeklyScheduleHtml(html) {
   return { hasTable: true, items, prevWeek, currentWeek, nextWeek };
 }
 
-function loadInitialSvCookie() {
-  const fromEnv = (process.env.SV_IUH_COOKIE || "").trim();
-  if (fromEnv) return fromEnv;
-  if (existsSync(SV_COOKIE_FILE)) {
-    return readFileSync(SV_COOKIE_FILE, "utf8").trim();
+export function loadInitialSvCookie({ env = process.env, cookieFile = SV_COOKIE_FILE } = {}) {
+  if (cookieFile && existsSync(cookieFile)) {
+    const cached = readFileSync(cookieFile, "utf8").trim();
+    if (cached) return cached;
   }
-  return "";
+  return String(env?.SV_IUH_COOKIE || "").trim();
 }
 
 function saveSvCookie(cookieValue) {
@@ -256,6 +264,52 @@ function saveSvCookie(cookieValue) {
   if (!cleaned) return;
   mkdirSync(SESSION_CACHE_DIR, { recursive: true });
   writeFileSync(SV_COOKIE_FILE, `${cleaned}\n`, "utf8");
+}
+
+function readSvBreaker(breakerFile = SV_BREAKER_FILE) {
+  if (!existsSync(breakerFile)) {
+    return { consecutiveFailures: 0, cooldownUntil: null, cooldownReason: null };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(breakerFile, "utf8"));
+    return {
+      consecutiveFailures: Number(parsed?.consecutiveFailures) || 0,
+      cooldownUntil: parsed?.cooldownUntil || null,
+      cooldownReason: parsed?.cooldownReason || null,
+    };
+  } catch {
+    return { consecutiveFailures: 0, cooldownUntil: null, cooldownReason: null };
+  }
+}
+
+function writeSvBreaker(state, breakerFile = SV_BREAKER_FILE) {
+  mkdirSync(path.dirname(breakerFile), { recursive: true });
+  writeFileSync(breakerFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+}
+
+export function applySvBreaker(state, { kind, retryAfterMs = 0, reason = "", nowMs = Date.now() }) {
+  if (kind === "reset") {
+    state.consecutiveFailures = 0;
+    state.cooldownUntil = null;
+    state.cooldownReason = null;
+    return { tripped: false, cooldownMs: 0, state };
+  }
+
+  state.consecutiveFailures = (Number(state.consecutiveFailures) || 0) + 1;
+  let cooldownMs = 0;
+  if (kind === "403" || kind === "fatal_auth" || kind === "relogin_failed") {
+    cooldownMs = 6 * 3600_000;
+  } else if (kind === "429") {
+    cooldownMs = Math.max(4 * 3600_000, Number(retryAfterMs) || 0);
+  } else if (state.consecutiveFailures >= 2) {
+    cooldownMs = 2 * 3600_000;
+  }
+
+  if (cooldownMs > 0) {
+    state.cooldownUntil = new Date(nowMs + cooldownMs).toISOString();
+    state.cooldownReason = reason || kind;
+  }
+  return { tripped: cooldownMs > 0, cooldownMs, state };
 }
 
 export function buildWeekRequest(dateStr, cookie) {
@@ -274,6 +328,9 @@ export function buildWeekRequest(dateStr, cookie) {
         Origin: SV_ORIGIN,
         Referer: `${SV_ORIGIN}/lich-theo-tuan.html`,
         "X-Requested-With": "XMLHttpRequest",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
         "User-Agent": BROWSER_UA,
         Cookie: cookie,
       },
@@ -282,19 +339,45 @@ export function buildWeekRequest(dateStr, cookie) {
   };
 }
 
-async function fetchWeekHtml(dateStr, cookie) {
+export async function fetchWeekHtml(dateStr, cookie, { fetchImpl = fetch } = {}) {
   const { url, options } = buildWeekRequest(dateStr, cookie);
-  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(20000) });
+  const res = await fetchImpl(url, {
+    ...options,
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
+  const setCookies =
+    typeof res.headers?.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : res.headers?.get?.("set-cookie")
+        ? [res.headers.get("set-cookie")]
+        : [];
+  if (res.status >= 300 && res.status < 400) {
+    return {
+      html: "",
+      status: res.status,
+      redirectedToLogin: true,
+      location: res.headers.get("location") || "",
+      contentType: res.headers.get("content-type") || "",
+      snippet: "",
+      setCookies,
+    };
+  }
   if (!res.ok) {
-    throw new Error(`Fetch sv.iuh.edu.vn HTTP ${res.status}`);
+    const err = new Error(`Fetch sv.iuh.edu.vn HTTP ${res.status}`);
+    err.status = res.status;
+    err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+    throw err;
   }
   const html = await res.text();
   return {
     html,
     status: res.status,
+    redirectedToLogin: false,
     location: res.headers.get("location") || (res.redirected ? res.url : ""),
     contentType: res.headers.get("content-type") || "",
     snippet: html.replace(/\s+/g, " ").trim().slice(0, 120),
+    setCookies,
   };
 }
 
@@ -345,11 +428,20 @@ export function shouldSyncSchedule({
   }
 }
 
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function randomJitterMs(minMs, maxMs) {
+  return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
+}
+
 export async function collectScheduleWeeks({
   startDate,
   weeks,
   fetchWeek,
   currentWeekIndex = 0,
+  sleepFn = defaultSleep,
+  delayRangeMs = [2500, 5000],
+  onSetCookies,
 }) {
   const items = [];
   const visitedWeeks = [];
@@ -359,13 +451,19 @@ export async function collectScheduleWeeks({
   let currentWeekOk = false;
 
   for (let w = 0; w < weeks && cursorDate; w++) {
+    if (w > 0 && Array.isArray(delayRangeMs) && delayRangeMs[1] > 0) {
+      await sleepFn(randomJitterMs(delayRangeMs[0], delayRangeMs[1]));
+    }
     visitedWeeks.push(cursorDate);
     const bounds = getWeekBoundsFromVnDate(cursorDate);
     const weekT0 = Date.now();
     const fetched = await fetchWeek(cursorDate);
     const weekSec = ((Date.now() - weekT0) / 1000).toFixed(1);
+    if (fetched && typeof fetched === "object" && Array.isArray(fetched.setCookies) && fetched.setCookies.length > 0) {
+      if (typeof onSetCookies === "function") onSetCookies(fetched.setCookies);
+    }
     const html = typeof fetched === "string" ? fetched : String(fetched?.html || "");
-    if (isLoginPageHtml(html)) {
+    if ((typeof fetched === "object" && fetched?.redirectedToLogin) || isLoginPageHtml(html)) {
       console.log(`[sync-schedule] Tuần ${cursorDate}: phiên hết hạn (${weekSec}s).`);
       const failedDiag = {
         status: typeof fetched === "object" && fetched ? (fetched.status ?? null) : null,
@@ -431,6 +529,23 @@ export async function syncSchedule() {
   const maxAgeHours = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS ?? 20));
   const force = process.env.FORCE_SYNC_SCHEDULE === "true";
   const skipPlaywright = process.env.SKIP_PLAYWRIGHT === "true";
+  const forceRelogin = process.env.FORCE_RELOGIN === "true";
+
+  if (!force && isQuietHoursVn()) {
+    console.log("[sync-schedule] Đang trong Quiet Hours (00:00–06:29 VN), bỏ qua đồng bộ.");
+    return null;
+  }
+
+  const breaker = readSvBreaker();
+  if (!force) {
+    const cd = isCooldownActive(breaker);
+    if (cd.active) {
+      const mins = Math.ceil(cd.remainingMs / 60000);
+      console.log(`[sync-schedule] Circuit breaker đang nghỉ (${mins} phút nữa, đến ${cd.until}, lý do: ${cd.reason}).`);
+      return null;
+    }
+  }
+
   const check = shouldSyncSchedule({ maxAgeHours, force });
   if (!check.shouldSync) {
     console.log(
@@ -441,20 +556,41 @@ export async function syncSchedule() {
 
   let cookie = loadInitialSvCookie();
   let reloggedThisRun = false;
-  if (!cookie) {
+
+  async function doLoginAndWait() {
+    const loginT0 = Date.now();
+    let fresh = "";
+    try {
+      fresh = (await loginSvWithPlaywright()).trim();
+    } catch (err) {
+      const kind = isFatalAuthMessage(err.message) ? "fatal_auth" : "relogin_failed";
+      applySvBreaker(breaker, { kind, reason: err.message });
+      writeSvBreaker(breaker);
+      throw err;
+    }
+    console.log(`[sync-schedule] Làm mới phiên sv.iuh.edu.vn hoàn tất sau ${((Date.now() - loginT0) / 1000).toFixed(1)}s.`);
+    if (!fresh) {
+      applySvBreaker(breaker, { kind: "relogin_failed", reason: "loginSvWithPlaywright trả về cookie rỗng" });
+      writeSvBreaker(breaker);
+      throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
+    }
+    saveSvCookie(fresh);
+    reloggedThisRun = true;
+    await defaultSleep(randomJitterMs(2000, 3500));
+    return fresh;
+  }
+
+  if (!cookie || (forceRelogin && !skipPlaywright)) {
     if (skipPlaywright) {
       console.log("[sync-schedule] Thiếu cookie sv.iuh.edu.vn trên fast-path, thoát mã 42 để chạy Playwright.");
       process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
     }
-    console.log("[sync-schedule] Chưa có cookie sv.iuh.edu.vn, đang đăng nhập...");
-    const loginT0 = Date.now();
-    cookie = (await loginSvWithPlaywright()).trim();
-    console.log(`[sync-schedule] Làm mới phiên sv.iuh.edu.vn hoàn tất sau ${((Date.now() - loginT0) / 1000).toFixed(1)}s.`);
-    if (!cookie) {
-      throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
-    }
-    saveSvCookie(cookie);
-    reloggedThisRun = true;
+    console.log(
+      forceRelogin
+        ? "[sync-schedule] FORCE_RELOGIN=true: bỏ qua cookie cũ, đang đăng nhập lại..."
+        : "[sync-schedule] Chưa có cookie sv.iuh.edu.vn, đang đăng nhập..."
+    );
+    cookie = await doLoginAndWait();
   }
 
   const todayVn = formatVnDate(new Date());
@@ -462,32 +598,44 @@ export async function syncSchedule() {
   const startDate = startOffsetDays !== 0 ? addDaysVnDate(todayVn, startOffsetDays) || todayVn : todayVn;
   const currentWeekIndex = startOffsetDays === -7 ? 1 : 0;
   const weeks = Math.max(1, Number(process.env.SYNC_WEEKS ?? 4));
-  let result = await collectScheduleWeeks({
-    startDate,
-    weeks,
-    currentWeekIndex,
-    fetchWeek: (d) => fetchWeekHtml(d, cookie),
-  });
+  const handleSetCookies = (setCookies) => {
+    const merged = mergeSetCookieHeaders(cookie, setCookies);
+    if (merged && merged !== cookie) {
+      cookie = merged;
+      saveSvCookie(cookie);
+    }
+  };
 
-  if (result.sessionExpired && !reloggedThisRun) {
-    if (skipPlaywright) {
-      console.log("[sync-schedule] Phiên hết hạn trên fast-path, thoát mã 42 để chạy Playwright.");
-      process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
-    }
-    console.log(`[sync-schedule] Phiên hết hạn tại tuần ${result.failedWeek}, đang đăng nhập lại...`);
-    const loginT0 = Date.now();
-    cookie = (await loginSvWithPlaywright()).trim();
-    console.log(`[sync-schedule] Làm mới phiên sv.iuh.edu.vn hoàn tất sau ${((Date.now() - loginT0) / 1000).toFixed(1)}s.`);
-    if (!cookie) {
-      throw new Error("loginSvWithPlaywright không trả về cookie hợp lệ");
-    }
-    saveSvCookie(cookie);
+  let result;
+  try {
     result = await collectScheduleWeeks({
       startDate,
       weeks,
       currentWeekIndex,
       fetchWeek: (d) => fetchWeekHtml(d, cookie),
+      onSetCookies: handleSetCookies,
     });
+
+    if (result.sessionExpired && !reloggedThisRun) {
+      if (skipPlaywright) {
+        console.log("[sync-schedule] Phiên hết hạn trên fast-path, thoát mã 42 để chạy Playwright.");
+        process.exit(NEED_PLAYWRIGHT_EXIT_CODE);
+      }
+      console.log(`[sync-schedule] Phiên hết hạn tại tuần ${result.failedWeek}, đang đăng nhập lại...`);
+      cookie = await doLoginAndWait();
+      result = await collectScheduleWeeks({
+        startDate,
+        weeks,
+        currentWeekIndex,
+        fetchWeek: (d) => fetchWeekHtml(d, cookie),
+        onSetCookies: handleSetCookies,
+      });
+    }
+  } catch (err) {
+    const kind = err.status === 429 ? "429" : err.status === 403 ? "403" : "transient";
+    applySvBreaker(breaker, { kind, retryAfterMs: err.retryAfterMs || 0, reason: err.message });
+    writeSvBreaker(breaker);
+    throw err;
   }
 
   if (result.sessionExpired) {
@@ -495,7 +643,14 @@ export async function syncSchedule() {
     console.error(
       `[sync-schedule] Chẩn đoán GetDanhSachLichTheoTuan (tuần ${result.failedWeek}): status=${d.status ?? "n/a"}, location=${d.location || "none"}, content-type=${d.contentType || "none"}, body="${d.snippet || ""}"`
     );
+    applySvBreaker(breaker, { kind: "relogin_failed", reason: `Phiên hết hạn tại tuần ${result.failedWeek} sau relogin` });
+    writeSvBreaker(breaker);
     throw new Error(`Phiên sv.iuh.edu.vn vẫn hết hạn tại tuần ${result.failedWeek} sau khi đăng nhập lại`);
+  }
+
+  if (breaker.consecutiveFailures || breaker.cooldownUntil) {
+    applySvBreaker(breaker, { kind: "reset" });
+    writeSvBreaker(breaker);
   }
 
   if (result.fetchedWeeks === 0) {
