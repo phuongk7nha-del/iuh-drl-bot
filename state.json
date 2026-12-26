@@ -8,8 +8,8 @@
   "lastSessionAlertAt": null,
   "lastSyncAlertAt": null,
   "lastSupabaseAlertAt": null,
-  "consecutiveFailures": 42,
+  "consecutiveFailures": 43,
   "reloginFailures": 0,
-  "cooldownUntil": "2026-12-26T16:20:11.721Z",
+  "cooldownUntil": "2026-12-26T18:20:54.982Z",
   "cooldownReason": "Fetch IUH HTTP 404"
 }
