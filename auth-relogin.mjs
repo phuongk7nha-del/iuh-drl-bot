@@ -1,6 +1,8 @@
 import { chromium } from 'playwright';
 import Tesseract from 'tesseract.js';
 
+export const BOT_DISABLED = true;
+
 function randomDelay(minMs, maxMs) {
   return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
 }
@@ -235,6 +237,9 @@ async function createStealthContext(browser) {
 }
 
 export async function reloginWithPlaywright(options = {}) {
+  if (BOT_DISABLED) {
+    throw new Error("BOT ĐÃ BỊ TẮT KHẨN CẤP (BOT_DISABLED=true). Từ chối mọi hành động đăng nhập vào trang sinh viên.");
+  }
   const user = (process.env.IUH_USER || '').trim();
   const pass = (process.env.IUH_PASS || '').trim();
   const targetUrl = (
@@ -345,6 +350,9 @@ export async function reloginWithPlaywright(options = {}) {
  * trả về chuỗi cookie phiên hợp lệ để dùng gọi GetDanhSachLichTheoTuan.
  */
 export async function loginSvWithPlaywright(options = {}) {
+  if (BOT_DISABLED) {
+    throw new Error("BOT ĐÃ BỊ TẮT KHẨN CẤP (BOT_DISABLED=true). Từ chối mọi hành động đăng nhập vào trang sinh viên.");
+  }
   const user = (options.user || process.env.SV_IUH_USER || process.env.IUH_USER || '').trim();
   const pass = (options.pass || process.env.SV_IUH_PASS || process.env.IUH_PASS || '').trim();
   const loginUrl = (

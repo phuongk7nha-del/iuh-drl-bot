@@ -23,6 +23,7 @@ const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+export const BOT_DISABLED = true;
 export const NEED_PLAYWRIGHT_EXIT_CODE = 42;
 export { isQuietHoursVn };
 
@@ -526,6 +527,10 @@ export async function collectScheduleWeeks({
 }
 
 export async function syncSchedule() {
+  if (BOT_DISABLED) {
+    console.log("[sync-schedule] BOT ĐÃ BỊ TẮT KHẨN CẤP (BOT_DISABLED=true). Không thực hiện bất kỳ yêu cầu nào tới sv.iuh.edu.vn.");
+    return null;
+  }
   const maxAgeHours = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS ?? 20));
   const force = process.env.FORCE_SYNC_SCHEDULE === "true";
   const skipPlaywright = process.env.SKIP_PLAYWRIGHT === "true";

@@ -1,3 +1,4 @@
+const BOT_DISABLED = true;
 const EXCLUDED_KEYWORDS = ["đã đủ số lượng", "hết hạn", "đã đăng ký"];
 
 function pad2(n) {
@@ -99,6 +100,7 @@ function upsertLog(logs, entry) {
 }
 
 async function scanPage() {
+  if (BOT_DISABLED) return;
   const rows = document.querySelectorAll("table.tblDoanvien tbody tr");
   if (!rows.length) return;
 
@@ -245,7 +247,7 @@ async function scanPage() {
   await chrome.storage.local.set({ eventLogs });
 }
 
-if (typeof document !== "undefined" && typeof chrome !== "undefined" && chrome.storage) {
+if (!BOT_DISABLED && typeof document !== "undefined" && typeof chrome !== "undefined" && chrome.storage) {
   scanPage().catch((err) => console.error("[IUH ĐRL Assistant]", err));
 }
 

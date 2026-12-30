@@ -31,6 +31,7 @@ const SNAPSHOT_META_FILE = path.join(SESSION_CACHE_DIR, "snapshot-meta.json");
 const DYNAMIC_SCHEDULE_PATH = path.join(__dirname, "dynamic-schedule.json");
 const STATIC_SCHEDULE_PATH = path.join(__dirname, "schedule.json");
 
+export const BOT_DISABLED = true;
 export const NEED_PLAYWRIGHT_EXIT_CODE = 42;
 export function shouldAutoRegisterEvent(event, userConfig) {
   if (userConfig?.auto_register_enabled !== true) return false;
@@ -45,6 +46,9 @@ export function shouldAutoRegisterEvent(event, userConfig) {
 
 // shortcut: live IUH active register button HTML not yet captured; supports direct href GET if present, otherwise skips safely
 async function tryAutoRegisterEvent(event, { cookie, targetUrl, fetchImpl = fetch } = {}) {
+  if (BOT_DISABLED) {
+    return { ok: false, reason: "bot_disabled" };
+  }
   const href = String(event?.registerHref || "").trim();
   if (!href) {
     return { ok: false, reason: "missing_register_href" };
@@ -899,6 +903,10 @@ async function pollOnce({
 }
 
 async function main() {
+  if (BOT_DISABLED) {
+    console.log("[watcher] BOT ĐÃ BỊ TẮT KHẨN CẤP (BOT_DISABLED=true). Không thực hiện bất kỳ yêu cầu nào tới trang sinh viên.");
+    return;
+  }
   const targetUrl = (process.env.TARGET_URL || DEFAULT_TARGET_URL).trim();
   const webhookUrl = (process.env.DISCORD_WEBHOOK_URL || "").trim();
   const forceReport = process.env.FORCE_REPORT === "true";

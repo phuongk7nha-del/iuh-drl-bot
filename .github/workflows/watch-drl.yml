@@ -1,13 +1,6 @@
 name: Watch IUH DRL Events
 
 on:
-  schedule:
-    # Daytime (07:00 - 21:20 GMT+7): every 10 minutes (polling 65s + 0-25s jitter)
-    - cron: "*/10 0-13 * * *"
-    - cron: "0,10,20 14 * * *"
-    # Evening (21:30 - 23:45 GMT+7): every 15 minutes (single-shot); Quiet Hours 00:00 - 06:59 VN
-    - cron: "30,45 14 * * *"
-    - cron: "*/15 15-16 * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,6 +12,8 @@ concurrency:
 
 jobs:
   watch:
+    # Bot disabled to protect student account
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
